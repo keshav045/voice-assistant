@@ -1770,12 +1770,19 @@ def google_auth_disconnect(authorization: Optional[str] = Header(None)):
 
 
 # --- LiveKit WebRTC Real-Time Endpoints ---
+def _get_clean_livekit_creds() -> Tuple[str, str, str]:
+    """Return stripped LiveKit URL, API key, and secret without accidental whitespace or quotes."""
+    return (
+        os.environ.get("LIVEKIT_URL", "").strip().strip('"').strip("'").strip(),
+        os.environ.get("LIVEKIT_API_KEY", "").strip().strip('"').strip("'").strip(),
+        os.environ.get("LIVEKIT_API_SECRET", "").strip().strip('"').strip("'").strip(),
+    )
+
+
 @app.get("/api/livekit/status")
 def livekit_status():
     """Check if LiveKit WebRTC is configured."""
-    url = os.environ.get("LIVEKIT_URL", "").strip()
-    key = os.environ.get("LIVEKIT_API_KEY", "").strip()
-    secret = os.environ.get("LIVEKIT_API_SECRET", "").strip()
+    url, key, secret = _get_clean_livekit_creds()
     return {
         "configured": bool(url and key and secret),
         "url": url if url else None,
@@ -1791,9 +1798,7 @@ def livekit_token(
     authorization: Optional[str] = Header(None),
 ):
     """Mint a WebRTC access token for LiveKit client."""
-    url = os.environ.get("LIVEKIT_URL", "").strip()
-    key = os.environ.get("LIVEKIT_API_KEY", "").strip()
-    secret = os.environ.get("LIVEKIT_API_SECRET", "").strip()
+    url, key, secret = _get_clean_livekit_creds()
 
     if not (url and key and secret):
         return {

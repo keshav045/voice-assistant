@@ -20,6 +20,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dotenv import load_dotenv
 load_dotenv(override=True)
 
+
+def _sanitize_livekit_env() -> None:
+    """Strip accidental quotes/whitespace from LiveKit credentials pasted in cloud dashboards."""
+    for key in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
+        val = os.environ.get(key)
+        if val is not None:
+            os.environ[key] = val.strip().strip('"').strip("'").strip()
+
+
+_sanitize_livekit_env()
+
 from livekit.agents import cli
 from agent.livekit_worker import server_options
 

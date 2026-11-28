@@ -506,3 +506,22 @@ async def test_livekit_llm_node_speaks_friendly_error_on_429(monkeypatch):
     finally:
         _LK_STATE.reset(tok)
 
+
+def test_livekit_env_sanitization_strips_whitespace_and_quotes(monkeypatch):
+    import run_livekit
+    from agent.main import _get_clean_livekit_creds
+
+    monkeypatch.setenv("LIVEKIT_URL", '  "wss://demo.livekit.cloud" \n')
+    monkeypatch.setenv("LIVEKIT_API_KEY", "  'API12345'\n ")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "  sec_abc123 \r\n")
+
+    url, key, secret = _get_clean_livekit_creds()
+    assert url == "wss://demo.livekit.cloud"
+    assert key == "API12345"
+    assert secret == "sec_abc123"
+
+    run_livekit._sanitize_livekit_env()
+    assert os.environ["LIVEKIT_URL"] == "wss://demo.livekit.cloud"
+    assert os.environ["LIVEKIT_API_KEY"] == "API12345"
+    assert os.environ["LIVEKIT_API_SECRET"] == "sec_abc123"
+
