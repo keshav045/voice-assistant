@@ -1,0 +1,89 @@
+services:
+  - type: web
+    name: nexus-voice-assistant
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: nexus-voice-env
+      - key: START_LIVEKIT_WORKER
+        value: "true"
+      - key: LIVEKIT_IDLE_PROCESSES
+        value: "0"
+      - key: HOST
+        value: "0.0.0.0"
+      - key: WORKERS
+        value: "1"
+      - key: RELOAD
+        value: "false"
+
+# Optional dedicated LiveKit Background Worker (requires Render paid 'starter' plan or higher).
+# If enabled, set START_LIVEKIT_WORKER="false" on nexus-voice-assistant above and set
+# BACKEND_URL="https://your-service.onrender.com" inside nexus-voice-env.
+#  - type: worker
+#    name: nexus-voice-worker
+#    runtime: docker
+#    plan: starter
+#    dockerfilePath: ./Dockerfile
+#    dockerContext: .
+#    dockerCommand: python run_livekit.py start
+#    envVars:
+#      - fromGroup: nexus-voice-env
+#      - key: LIVEKIT_IDLE_PROCESSES
+#        value: "1"
+
+envVarGroups:
+  - name: nexus-voice-env
+    envVars:
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://openrouter.ai/api/v1
+      - key: OPENAI_MODEL
+        value: nvidia/nemotron-3-ultra-550b-a55b:free
+      - key: OPENAI_FALLBACK_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_TTS_VOICE
+        value: alloy
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: DEEPGRAM_STT_MODEL
+        value: flux-general-en
+      - key: DEEPGRAM_REST_STT_MODEL
+        value: nova-3
+      - key: DEEPGRAM_TTS_MODEL
+        value: aura-2-andromeda-en
+      - key: TURN_DETECTION
+        value: stt
+      - key: USE_LANGGRAPH
+        value: "true"
+      - key: USE_LANGGRAPH_VOICE
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: SENDER_EMAIL
+        sync: false
+      - key: SENDER_APP_PASSWORD
+        sync: false
+      - key: DEFAULT_TIMEZONE
+        value: Asia/Kolkata
+      - key: LOG_LEVEL
+        value: info

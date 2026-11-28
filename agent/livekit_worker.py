@@ -116,10 +116,18 @@ def _get_backend_client() -> httpx.AsyncClient:
     return _BACKEND_HTTP_CLIENT
 
 
+def _resolve_backend_publish_url() -> str:
+    """Resolve FastAPI SSE publish endpoint for same-container or split-service deployments."""
+    base = os.environ.get("BACKEND_URL", "").strip().rstrip("/")
+    if base:
+        return f"{base}/api/updates/publish"
+    port = os.environ.get("PORT", "8000").strip() or "8000"
+    return f"http://127.0.0.1:{port}/api/updates/publish"
+
+
 async def _push_backend_update(event_type: str, data: dict) -> None:
     """Forward real-time telemetry, news, or state events to the FastAPI SSE bus."""
-    port = os.environ.get("PORT", "8000")
-    url = f"http://127.0.0.1:{port}/api/updates/publish"
+    url = _resolve_backend_publish_url()
     try:
         client = _get_backend_client()
         await client.post(url, json={"event_type": event_type, "data": data})

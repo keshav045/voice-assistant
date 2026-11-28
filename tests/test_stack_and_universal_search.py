@@ -385,3 +385,33 @@ async def test_livekit_voice_agent_prefetches_universal_search():
         assert any(t["tool"] == "web_search" for t in state.current_turn_tools)
     finally:
         _LK_STATE.reset(tok)
+
+
+def test_embedded_livekit_worker_toggle(monkeypatch):
+    import run_server
+
+    monkeypatch.delenv("START_LIVEKIT_WORKER", raising=False)
+    assert run_server._should_start_embedded_worker() is False
+
+    monkeypatch.setenv("START_LIVEKIT_WORKER", "true")
+    monkeypatch.delenv("LIVEKIT_URL", raising=False)
+    assert run_server._should_start_embedded_worker() is False
+
+    monkeypatch.setenv("LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "API123456")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "your_secret_here")
+    assert run_server._should_start_embedded_worker() is False
+
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "real-secret-value")
+    assert run_server._should_start_embedded_worker() is True
+
+
+def test_livekit_backend_publish_url_resolution(monkeypatch):
+    from agent.livekit_worker import _resolve_backend_publish_url
+
+    monkeypatch.delenv("BACKEND_URL", raising=False)
+    monkeypatch.setenv("PORT", "10000")
+    assert _resolve_backend_publish_url() == "http://127.0.0.1:10000/api/updates/publish"
+
+    monkeypatch.setenv("BACKEND_URL", "https://nexus-voice.onrender.com/")
+    assert _resolve_backend_publish_url() == "https://nexus-voice.onrender.com/api/updates/publish"

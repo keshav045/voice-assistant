@@ -23,9 +23,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Create non-root application user and data/model directories
+# Create non-root application user and runtime directories
 RUN useradd -m -u 1000 appuser && \
-    mkdir -p /app/data /app/models && \
+    mkdir -p /app/data /app/models /app/logs && \
     chown -R appuser:appuser /app
 
 # Copy application source code & runtime assets
@@ -46,8 +46,8 @@ USER appuser
 
 EXPOSE 8000
 
-# Health check verifies both HTTP server and SQLite database connection
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+# Health check verifies HTTP server, cloud PostgreSQL, and Redis connectivity
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
 
 # Production server start with dynamic port support

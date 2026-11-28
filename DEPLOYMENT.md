@@ -94,20 +94,14 @@ curl http://localhost:8000/health
 
 Nexus is fully containerized and automatically adheres to dynamic cloud port bindings (`${PORT:-8000}`).
 
-#### 1. Deploy on Render
-1. Connect your GitHub repository to [Render](https://render.com).
-2. Create a new **Web Service**.
-3. Select **Docker** as the Runtime environment.
-4. Set the following Environment Variables in the Render dashboard:
-   - `DEEPGRAM_API_KEY`: your Deepgram API key
-   - `OPENAI_API_KEY`: your OpenRouter or NVIDIA NIM API key
-   - `OPENAI_BASE_URL`: `https://openrouter.ai/api/v1` (or `https://integrate.api.nvidia.com/v1`)
-   - `OPENAI_MODEL`: `nvidia/nemotron-3-ultra-550b-a55b:free` (or `nvidia/nemotron-3-ultra-550b-a55b`)
-   - `DATABASE_URL`: your external cloud PostgreSQL URI
-   - `REDIS_URL`: your external cloud Redis URI
-   - `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`: your LiveKit Cloud credentials
-5. Set Health Check Path to: `/health`.
-6. Click **Create Web Service**.
+#### 1. Deploy on Render (Blueprint via `render.yaml`)
+1. Push your repository to GitHub (`keshav045/voice-assistant`).
+2. In the [Render Dashboard](https://dashboard.render.com), click **New +** -> **Blueprint** and select your repository.
+3. Render reads `render.yaml` and creates the shared environment group `nexus-voice-env` plus the `nexus-voice-assistant` Docker web service (`plan: free`, with `START_LIVEKIT_WORKER=true` and `/health` check).
+4. Enter your secret values when prompted (`OPENROUTER_API_KEY` or `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, plus optional Gmail/Google OAuth keys) and click **Apply**.
+5. Once live, copy your `https://<your-service>.onrender.com` URL:
+   - Leave `GOOGLE_REDIRECT_URI` unset (it auto-resolves to `https://<your-service>.onrender.com/api/auth/google/callback`) and add that exact callback URL to **Google Cloud Console -> Credentials -> Authorized redirect URIs**.
+6. *(Optional Paid Scale-Out)*: To run `run_livekit.py start` in a dedicated Render Background Worker (`plan: starter`), uncomment `nexus-voice-worker` in `render.yaml`, set `START_LIVEKIT_WORKER=false` on the web service, and add `BACKEND_URL=https://<your-service>.onrender.com` to `nexus-voice-env`.
 
 #### 2. Deploy on Railway
 1. Install Railway CLI or connect via the [Railway Dashboard](https://railway.app).
