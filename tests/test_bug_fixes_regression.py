@@ -204,3 +204,82 @@ def test_livekit_speech_launch_and_screening_guards():
     assert r_name4 == "web_search"
     assert r_args4["query"] == "Python 3.13 features"
     assert r_args4["max_results"] == 3
+
+
+@pytest.mark.asyncio
+async def test_cricket_livescorecard_detection_expansion_and_refusal_fallback():
+    """Shorthand cricket score queries ('ind vs new livescorecard') must hit live search even if LLM refuses."""
+    from types import SimpleNamespace
+    from agent.tools.search import (
+        _expand_cricket_search_query,
+        _format_cricinfo_score,
+        is_cricket_score_query,
+    )
+    from agent.main import _is_llm_refusal_or_no_live_data, _plan_single_uncalled_intent
+    from agent.livekit_worker import LiveKitSessionState, NexusVoiceAgent, _LK_STATE
+    from livekit.agents import llm
+
+    assert is_cricket_score_query("ind vs new livescorecard") is True
+    assert is_cricket_score_query("India vs New Zealand live scorecard") is True
+    assert is_cricket_score_query("ind vs nz live score") is True
+    assert is_cricket_score_query("new vs old iphone") is False
+
+    expanded = _expand_cricket_search_query("ind vs new livescorecard")
+    assert expanded == "India vs New Zealand live cricket scorecard"
+    assert _format_cricinfo_score("New Zealand 356/10 v India 116/6 *") == (
+        "Live Cricket Score: New Zealand 356 for 10 versus India 116 for 6 (batting)."
+    )
+
+    assert _is_llm_refusal_or_no_live_data("I don't have access to live data right now.") is True
+    assert _is_llm_refusal_or_no_live_data("I'm sorry, but I can't assist with that.") is True
+    assert _is_llm_refusal_or_no_live_data("New Zealand is 356 for 10 versus India 116 for 6.") is False
+
+    planned = _plan_single_uncalled_intent("ind vs new livescorecard")
+    assert planned and planned[0][0] == "web_search"
+
+    fake_ws = {
+        "success": True,
+        "query": "ind vs new livescorecard",
+        "count": 1,
+        "results": [{"title": "New Zealand 356/10 v India 116/6 *", "snippet": "Live Cricket Score: New Zealand 356 for 10 versus India 116 for 6 (batting).", "source": "https://www.espncricinfo.com"}],
+        "spoken": "Live Cricket Score: New Zealand 356 for 10 versus India 116 for 6 (batting).",
+    }
+
+    class _RefusalCompletions:
+        async def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="I don't have live data.", tool_calls=None),
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_RefusalCompletions()))
+    with (
+        patch("agent.main._get_async_openai_client", return_value=fake_client),
+        patch("agent.tools.search.web_search", return_value=fake_ws),
+        patch.dict(
+            "agent.main.TOOLS_REGISTRY",
+            {**__import__("agent.tools", fromlist=["TOOLS_REGISTRY"]).TOOLS_REGISTRY, "web_search": lambda **kw: fake_ws},
+        ),
+    ):
+        turn_res = await process_user_turn("ind vs new livescorecard", f"cric-reg-{uuid.uuid4().hex[:6]}", "guest")
+        assert any(t["tool"] == "web_search" for t in turn_res["tool_calls_executed"])
+        assert "356 for 10" in turn_res["spoken_reply"]
+        assert "don't have live data" not in turn_res["spoken_reply"].lower()
+
+    st = LiveKitSessionState()
+    tok = _LK_STATE.set(st)
+    try:
+        lk_agent = NexusVoiceAgent()
+        ctx = llm.ChatContext.empty()
+        user_msg = ctx.add_message(role="user", content="ind vs new livescorecard")
+        with patch("agent.livekit_worker.search.web_search", return_value=fake_ws):
+            await lk_agent.on_user_turn_completed(ctx, user_msg)
+        assert any(t["tool"] == "web_search" for t in st.current_turn_tools)
+        chunks = [c async for c in lk_agent.llm_node(ctx, [], None)]
+        assert chunks == [fake_ws["spoken"]]
+    finally:
+        _LK_STATE.reset(tok)

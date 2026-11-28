@@ -1,5 +1,4 @@
--- Personal Voice Assistant Database Schema
--- Matches PDF specification for core tables
+-- Personal Voice Assistant Database Schema (PostgreSQL & Test SQLite Compatible)
 
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
@@ -27,7 +26,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     tool TEXT NOT NULL,
     args_json TEXT,
     result_size INTEGER,
-    latency_ms REAL,
+    latency_ms DOUBLE PRECISION,
     error TEXT,
     created_at TEXT NOT NULL
 );
@@ -36,7 +35,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     started_at TEXT NOT NULL,
     ended_at TEXT,
-    stt_seconds REAL DEFAULT 0.0,
+    stt_seconds DOUBLE PRECISION DEFAULT 0.0,
     tts_chars INTEGER DEFAULT 0,
     llm_tokens INTEGER DEFAULT 0
 );
@@ -51,7 +50,6 @@ CREATE TABLE IF NOT EXISTS doc_chunks (
     modified_at TEXT NOT NULL
 );
 
--- PDF Plan Data Model Additions
 CREATE TABLE IF NOT EXISTS papers (
     id TEXT PRIMARY KEY,
     source_url TEXT,
@@ -115,7 +113,6 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 
--- User Authentication & Personal History
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT UNIQUE NOT NULL,
@@ -138,11 +135,10 @@ CREATE TABLE IF NOT EXISTS chat_history (
     user_message TEXT NOT NULL,
     spoken_reply TEXT NOT NULL,
     tool_calls TEXT,
-    latency_ms REAL,
+    latency_ms DOUBLE PRECISION,
     created_at TEXT NOT NULL
 );
 
--- Google OAuth & Third-party Integrations
 CREATE TABLE IF NOT EXISTS user_oauth_tokens (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -155,16 +151,15 @@ CREATE TABLE IF NOT EXISTS user_oauth_tokens (
     updated_at TEXT NOT NULL
 );
 
--- Execution Tracing & Observability (LangSmith & Local SQLite Traces)
 CREATE TABLE IF NOT EXISTS execution_traces (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     user_id TEXT NOT NULL DEFAULT 'guest',
     name TEXT NOT NULL,
     run_type TEXT NOT NULL DEFAULT 'chain',
-    start_time REAL NOT NULL,
-    end_time REAL,
-    latency_ms REAL,
+    start_time DOUBLE PRECISION NOT NULL,
+    end_time DOUBLE PRECISION,
+    latency_ms DOUBLE PRECISION,
     status TEXT NOT NULL DEFAULT 'running',
     inputs_json TEXT,
     outputs_json TEXT,
@@ -172,7 +167,6 @@ CREATE TABLE IF NOT EXISTS execution_traces (
     created_at TEXT NOT NULL
 );
 
--- Custom Email Sender Profiles
 CREATE TABLE IF NOT EXISTS user_email_profiles (
     user_id TEXT PRIMARY KEY,
     sender_name TEXT NOT NULL,
@@ -184,13 +178,12 @@ CREATE TABLE IF NOT EXISTS user_email_profiles (
     updated_at TEXT NOT NULL
 );
 
--- Persistent Calendar Events
 CREATE TABLE IF NOT EXISTS calendar_events (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL DEFAULT 'guest',
     title TEXT NOT NULL,
     start TEXT NOT NULL,
-    end TEXT NOT NULL,
+    "end" TEXT NOT NULL,
     attendees_json TEXT NOT NULL DEFAULT '[]',
     calendar_id TEXT NOT NULL DEFAULT 'primary',
     status TEXT NOT NULL DEFAULT 'confirmed',

@@ -291,9 +291,9 @@ def _compose_email(description: str, recipient_name: str = "", sender_name: Opti
         if name_match and name_match.group(1).lower() not in _stop_names:
             target_name = name_match.group(1).capitalize()
 
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    base_url = os.environ.get("OPENAI_BASE_URL", "").strip() or None
-    if not api_key and not base_url:
+    from agent.llm_config import resolve_llm_config
+    llm_cfg = resolve_llm_config()
+    if not llm_cfg.get("configured"):
         is_meeting = any(w in description.lower() for w in ["meet", "sync", "call", "schedule", "catch up", "reschedule"])
         subject = "Meeting Invitation: Discussion" if is_meeting else f"Message{' for ' + target_name if target_name else ''}"
         greeting = f"Hello {target_name}," if target_name else "Hello,"
@@ -302,7 +302,14 @@ def _compose_email(description: str, recipient_name: str = "", sender_name: Opti
 
     try:
         from openai import OpenAI  # synchronous client
-        client = OpenAI(api_key=api_key or "ollama", base_url=base_url, timeout=10.0)
+        client_kwargs: Dict[str, Any] = {
+            "api_key": llm_cfg["api_key"],
+            "base_url": llm_cfg["base_url"],
+            "timeout": 10.0,
+        }
+        if llm_cfg.get("default_headers"):
+            client_kwargs["default_headers"] = llm_cfg["default_headers"]
+        client = OpenAI(**client_kwargs)
 
         prompt = f"""You are a professional email assistant.
 Sender: {effective_sender} (Person sending the email).
@@ -324,18 +331,15 @@ Respond ONLY with valid JSON in this exact format:
   "body": "Hello {target_name if target_name else 'there'},\\n\\n<meeting/message details>\\n\\nBest regards,\\n{effective_sender}"
 }}"""
 
-        email_model = os.environ.get("OPENAI_MODEL", "qwen2.5:1.5b").strip() or "qwen2.5:1.5b"
-        email_kwargs = {
+        email_model = llm_cfg["model"]
+        email_kwargs: Dict[str, Any] = {
             "model": email_model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.4,
             "max_tokens": 400,
         }
-        if base_url and "11434" in base_url:
-            extra_email_body = {"options": {"num_ctx": 4096}, "keep_alive": "30m"}
-            if "qwen3" in email_model.lower():
-                extra_email_body["think"] = False
-            email_kwargs["extra_body"] = extra_email_body
+        if llm_cfg.get("provider") == "openrouter" and os.environ.get("NEMOTRON_REASONING", "false").lower() not in {"1", "true", "yes"}:
+            email_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
         response = client.chat.completions.create(**email_kwargs)
 
         import json

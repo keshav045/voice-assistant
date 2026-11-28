@@ -47,12 +47,28 @@ from db.models import (
     db_list_chat_sessions,
     db_get_session_turns,
     db_delete_chat_session,
+    list_database_tables,
+)
+from agent.llm_config import resolve_deepgram_api_key, resolve_llm_config
+from agent.redis_store import (
+    redis_get_confirmation,
+    redis_health_check,
+    redis_pop_confirmation,
+    redis_set_confirmation,
 )
 from agent.prompts import SYSTEM_PROMPT, COMPACT_SYSTEM_PROMPT
 from agent.confirm import requires_confirmation, format_read_back, is_confirmed
 from agent.memory import get_memory_context
 from agent.screening import screen_input, screen_output
 from agent.tools import TOOLS_REGISTRY, TOOL_SCHEMAS
+from agent.tools.search import (
+    extract_web_search_query,
+    is_cricket_score_query,
+    is_llm_refusal_or_no_live_data,
+    is_personal_or_conversational_query,
+    is_web_search_query,
+)
+_is_llm_refusal_or_no_live_data = is_llm_refusal_or_no_live_data
 from agent.session import get_messages_for_prompt, add_turn
 from agent.safety import validate_tool_args, is_write_action
 
@@ -72,12 +88,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "qwen2.5:1.5b")
-OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "http://localhost:11434/v1").strip() or None
-
-# Pending confirmations cache per session
-_PENDING_CONFIRMATIONS: Dict[str, Dict[str, Any]] = {}
+_DEFAULT_LLM_CFG = resolve_llm_config()
+OPENAI_API_KEY = _DEFAULT_LLM_CFG["api_key"]
+OPENAI_MODEL = _DEFAULT_LLM_CFG["model"]
+OPENAI_BASE_URL = _DEFAULT_LLM_CFG["base_url"]
 
 # Per-request context flag indicating web frontend handles opening returned URLs
 _CLIENT_HANDLES_URLS: contextvars.ContextVar[bool] = contextvars.ContextVar("client_handles_urls", default=False)
@@ -86,21 +100,29 @@ _CLIENT_HANDLES_URLS: contextvars.ContextVar[bool] = contextvars.ContextVar("cli
 _ASYNC_CLIENT_POOL: Dict[Tuple[int, str, str], AsyncOpenAI] = {}
 
 
-def _get_async_openai_client(api_key: str, base_url: Optional[str]) -> AsyncOpenAI:
+def _get_async_openai_client(
+    api_key: str,
+    base_url: Optional[str],
+    default_headers: Optional[Dict[str, str]] = None,
+) -> AsyncOpenAI:
     """Return a cached AsyncOpenAI client bound to the active event loop with explicit timeouts."""
     try:
         loop_id = id(asyncio.get_running_loop())
     except RuntimeError:
         loop_id = 0
-    key = (loop_id, api_key, base_url or "")
+    headers_key = tuple(sorted((default_headers or {}).items()))
+    key = (loop_id, api_key, base_url or "", str(headers_key))
     client = _ASYNC_CLIENT_POOL.get(key)
     if client is None:
-        client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=httpx.Timeout(25.0, connect=4.0),
-            max_retries=1,
-        )
+        client_kwargs: Dict[str, Any] = {
+            "api_key": api_key,
+            "base_url": base_url,
+            "timeout": httpx.Timeout(25.0, connect=4.0),
+            "max_retries": 1,
+        }
+        if default_headers:
+            client_kwargs["default_headers"] = default_headers
+        client = AsyncOpenAI(**client_kwargs)
         if len(_ASYNC_CLIENT_POOL) > 16:
             _ASYNC_CLIENT_POOL.pop(next(iter(_ASYNC_CLIENT_POOL)))
         _ASYNC_CLIENT_POOL[key] = client
@@ -142,12 +164,12 @@ class ChatResponse(BaseModel):
     confirmation_question: Optional[str] = None
     session_id: str
     latency_ms: float
-    model: Optional[str] = "qwen2.5:1.5b"
+    model: Optional[str] = "nvidia/nemotron-3-ultra-550b-a55b:free"
 
 
 class TTSRequest(BaseModel):
     text: str
-    voice: Optional[str] = "alloy"
+    voice: Optional[str] = "aura-2-andromeda-en"
     speed: Optional[float] = 1.0
 
 
@@ -305,13 +327,18 @@ def _is_tool_call_aligned_with_intent(tool_name: str, user_text: str) -> bool:
     if tool_name in {"web_search", "get_live_news"}:
         if any(k in lower for k in ["search my email", "search email", "search emails", "my docs", "search docs"]):
             return False
+        if is_personal_or_conversational_query(user_text):
+            return False
+        if is_cricket_score_query(user_text) or is_web_search_query(user_text):
+            return True
         # Use word boundaries to prevent substring triggers like 'ai' inside 'pain'
         search_phrases = [
             "tell me", "what is", "who is", "where is", "when is", "how to", "how is",
         ]
         search_words = [
             "search", "serch", "nwes", "lateest", "ai", "who", "what", "where", "when", "why", "how",
-            "score", "scores", "news", "headline", "headlines", "breaking", "match", "vs", "cricket",
+            "score", "scores", "scorecard", "livescore", "livescorecard", "cricinfo", "cricbuzz",
+            "news", "headline", "headlines", "breaking", "match", "vs", "cricket",
             "weather", "latest", "price", "stock", "information", "find", "update", "updates", "result", "results",
         ]
         return any(p in lower for p in search_phrases) or any(re.search(rf"\b{re.escape(w)}\b", lower) for w in search_words)
@@ -423,12 +450,16 @@ async def _stage_or_execute_tool(
             return preview, False
         clean_exec = _filter_handler_kwargs(handler, exec_args)
         read_back = format_read_back("create_event", clean_exec)
-        _PENDING_CONFIRMATIONS[session_id] = {
-            "tool": "create_event",
-            "args": clean_exec,
-            "user_id": effective_user_id,
-            "question": read_back,
-        }
+        await asyncio.to_thread(
+            redis_set_confirmation,
+            session_id,
+            {
+                "tool": "create_event",
+                "args": clean_exec,
+                "user_id": effective_user_id,
+                "question": read_back,
+            },
+        )
         return {
             "success": True,
             "pending_confirmation": True,
@@ -446,12 +477,16 @@ async def _stage_or_execute_tool(
             return {"success": False, "task_id": target, "spoken": f"Could not find task '{target}' to delete."}, False
         clean_exec = _filter_handler_kwargs(handler, {"task_id": target, "user_id": effective_user_id})
         read_back = format_read_back("delete_task", clean_exec)
-        _PENDING_CONFIRMATIONS[session_id] = {
-            "tool": "delete_task",
-            "args": clean_exec,
-            "user_id": effective_user_id,
-            "question": read_back,
-        }
+        await asyncio.to_thread(
+            redis_set_confirmation,
+            session_id,
+            {
+                "tool": "delete_task",
+                "args": clean_exec,
+                "user_id": effective_user_id,
+                "question": read_back,
+            },
+        )
         return {
             "success": True,
             "pending_confirmation": True,
@@ -560,10 +595,19 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
                 break
         planned.append(("get_live_news", {"topic": topic, "max_results": 5}))
 
-    # Web search
-    elif (lower_q.startswith("search ") or lower_q.startswith("serch ") or "cricket score" in lower_q) and not any(k in lower_q for k in ["email", "emails", "inbox", "my docs", "docs"]):
-        s_query = re.sub(r"^(search\s+(for\s+)?|serch\s+(for\s+)?)", "", clean_text, flags=re.I).strip()
-        s_args: Dict[str, Any] = {"query": s_query or clean_text}
+    # Explicit search / live sports / cricket scores
+    elif (
+        is_cricket_score_query(clean_text)
+        or lower_q.startswith("search ")
+        or lower_q.startswith("serch ")
+        or lower_q.startswith("look up ")
+        or lower_q.startswith("google ")
+        or "cricket score" in lower_q
+        or "live score" in lower_q
+        or "scorecard" in lower_q
+    ) and not any(k in lower_q for k in ["email", "emails", "inbox", "my docs", "docs"]):
+        s_query = extract_web_search_query(clean_text) or clean_text
+        s_args: Dict[str, Any] = {"query": s_query}
         m_res = re.search(r"(\d+)\s+results?", clean_text, re.IGNORECASE)
         if m_res:
             s_args["max_results"] = int(m_res.group(1))
@@ -670,6 +714,13 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
             tz_val = "Narnia"
         tm_args = {"timezone": tz_val} if tz_val else {}
         planned.append(("get_current_time", tm_args))
+
+    # Universal live search catch-all for general factual/weather/price/lookup queries
+    elif is_web_search_query(clean_text) and not any(
+        k in lower_q for k in ["email", "emails", "inbox", "my docs", "docs", "task", "meeting", "calendar", "schedule", "whatsapp"]
+    ):
+        s_query = extract_web_search_query(clean_text) or clean_text
+        planned.append(("web_search", {"query": s_query}))
 
     return planned
 
@@ -887,12 +938,12 @@ async def _run_openai_tool_loop(
     session_id: str,
     effective_user_id: str,
     executed_tools: List[Dict[str, Any]],
+    default_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, bool]:
-    """Run unified multi-step OpenAI/Ollama tool-calling loop with confirmation staging."""
-    client = _get_async_openai_client(api_key or "local-model", base_url)
+    """Run unified multi-step OpenAI-compatible (Nemotron 3 Ultra) tool-calling loop with confirmation staging."""
+    client = _get_async_openai_client(api_key or "missing-api-key", base_url, default_headers=default_headers)
     history = get_messages_for_prompt(session_id)
-    is_local = bool(base_url and "11434" in base_url)
-    sys_prompt = COMPACT_SYSTEM_PROMPT if is_local else SYSTEM_PROMPT
+    sys_prompt = SYSTEM_PROMPT
     facts = await asyncio.to_thread(db_list_facts, None, effective_user_id)
     if facts:
         facts_summary = "\n".join(f"- {f['fact']}" for f in facts[:10])
@@ -903,13 +954,6 @@ async def _run_openai_tool_loop(
 
     spoken = ""
     requires_confirmation_flag = False
-    _has_followup_step = bool(
-        re.search(
-            r"\b(?:and|then)\b.*\b(?:add|task|create|schedule|email|mail|send|remember|forget|whatsapp|search|calculate|open|complete|delete|list|find|summarize|draft)\b",
-            clean_text,
-            re.I,
-        )
-    )
 
     for _step in range(3):
         req_kwargs: Dict[str, Any] = {
@@ -920,11 +964,8 @@ async def _run_openai_tool_loop(
             "temperature": 0.3,
             "max_tokens": 600,
         }
-        if is_local:
-            extra_body: Dict[str, Any] = {"options": {"num_ctx": 4096}, "keep_alive": "30m"}
-            if "qwen3" in (model or "").lower():
-                extra_body["think"] = False
-            req_kwargs["extra_body"] = extra_body
+        if base_url and "openrouter.ai" in base_url.lower() and os.environ.get("NEMOTRON_REASONING", "false").lower() not in {"1", "true", "yes"}:
+            req_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
 
         response = await client.chat.completions.create(**req_kwargs)
         if not response or not response.choices:
@@ -943,9 +984,13 @@ async def _run_openai_tool_loop(
                     executed_tools.extend(dispatched_items)
                     if req_conf:
                         requires_confirmation_flag = True
-                        spoken = _PENDING_CONFIRMATIONS.get(session_id, {}).get("question") or spoken
+                        pending_conf = await asyncio.to_thread(redis_get_confirmation, session_id)
+                        spoken = (pending_conf or {}).get("question") or spoken
                     else:
                         spoken = _clean_spoken_text(dispatched_items[-1]["result"].get("spoken") or spoken)
+                elif is_llm_refusal_or_no_live_data(spoken):
+                    # Discard ungrounded "no live data" refusal so deterministic web fallback runs.
+                    spoken = ""
             break
 
         messages.append(msg)
@@ -967,7 +1012,8 @@ async def _run_openai_tool_loop(
             })
 
             if req_conf:
-                spoken = _PENDING_CONFIRMATIONS[session_id]["question"]
+                pending_conf = await asyncio.to_thread(redis_get_confirmation, session_id)
+                spoken = (pending_conf or {}).get("question") or spoken
                 requires_confirmation_flag = True
                 break
 
@@ -991,7 +1037,8 @@ async def _run_openai_tool_loop(
                 })
                 if em_req_c:
                     requires_confirmation_flag = True
-                    spoken = _PENDING_CONFIRMATIONS[session_id]["question"]
+                    pending_conf = await asyncio.to_thread(redis_get_confirmation, session_id)
+                    spoken = (pending_conf or {}).get("question") or spoken
                     break
 
         if requires_confirmation_flag:
@@ -1002,21 +1049,9 @@ async def _run_openai_tool_loop(
             spoken = _clean_spoken_text(raw) or "How can I assist you today?"
             break
 
-        # For local Ollama models, return verified single-step tool spoken outputs directly
-        # to eliminate extra LLM latency and prevent raw JSON echo (e.g. T001 web_search).
-        if (
-            is_local
-            and not _has_followup_step
-            and len(executed_tools) == 1
-            and isinstance(executed_tools[0].get("result"), dict)
-            and executed_tools[0]["result"].get("spoken")
-        ):
-            spoken = _clean_spoken_text(executed_tools[0]["result"]["spoken"])
-            break
-
         messages.extend(step_tool_results)
 
-    # Guard against small local models echoing raw JSON tool payloads aloud
+    # Guard against models echoing raw JSON tool payloads aloud
     if spoken.lstrip().startswith("{") and ("\"success\"" in spoken or "'success'" in spoken):
         for tc_item in reversed(executed_tools):
             r = tc_item.get("result")
@@ -1028,7 +1063,7 @@ async def _run_openai_tool_loop(
 
 
 async def process_user_turn(user_text: str, session_id: str, user_id: Optional[str] = "guest") -> Dict[str, Any]:
-    """Execute conversational turn with screening, HITL confirmation, pooled LLM calls, and non-blocking tools."""
+    """Execute conversational turn with screening, HITL confirmation, Nemotron LLM calls, and non-blocking tools."""
     start_time = time.perf_counter()
     clean_text = user_text.strip()
     session_id = session_id or f"sess-{uuid.uuid4().hex[:8]}"
@@ -1037,17 +1072,19 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
     spoken = ""
     executed_tools: List[Dict[str, Any]] = []
     requires_confirmation_flag = False
-    curr_key = os.environ.get("OPENAI_API_KEY", OPENAI_API_KEY)
-    curr_base = os.environ.get("OPENAI_BASE_URL", "").strip() or None
-    curr_model = os.environ.get("OPENAI_MODEL", OPENAI_MODEL)
+    llm_cfg = resolve_llm_config()
+    curr_key = llm_cfg["api_key"]
+    curr_base = llm_cfg["base_url"]
+    curr_model = llm_cfg["model"]
+    curr_headers = llm_cfg.get("default_headers") or {}
 
-    # 0. Handle pending Human-In-The-Loop confirmation turn
-    if session_id in _PENDING_CONFIRMATIONS:
+    # 0. Handle pending Human-In-The-Loop confirmation turn stored in Redis
+    if await asyncio.to_thread(redis_get_confirmation, session_id):
         decision = is_confirmed(clean_text)
         if decision is True:
-            pending = _PENDING_CONFIRMATIONS.pop(session_id)
-            t_name = pending["tool"]
-            t_args = pending["args"]
+            pending = await asyncio.to_thread(redis_pop_confirmation, session_id) or {}
+            t_name = pending.get("tool", "")
+            t_args = pending.get("args", {})
             handler = TOOLS_REGISTRY.get(t_name)
             t_res: Dict[str, Any] = {"success": False, "spoken": "Could not execute confirmed action."}
             if handler:
@@ -1068,7 +1105,7 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
                 "model": curr_model,
             }
         elif decision is False:
-            _PENDING_CONFIRMATIONS.pop(session_id)
+            await asyncio.to_thread(redis_pop_confirmation, session_id)
             spoken = "Okay, I cancelled that action."
             add_turn(session_id, clean_text, spoken)
             return {
@@ -1081,7 +1118,7 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
             }
         else:
             # New unrelated turn clears stale confirmation instead of trapping the user
-            _PENDING_CONFIRMATIONS.pop(session_id, None)
+            await asyncio.to_thread(redis_pop_confirmation, session_id)
 
     # 1. Toxicity & Comprehensive Input Screening (injection, physical scope, PII masking)
     from agent.safety import check_toxicity
@@ -1198,34 +1235,37 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
             "model": curr_model,
         }
 
-    if (curr_key and not curr_key.startswith("your-")) or curr_base:
+    if llm_cfg.get("configured"):
         try:
             spoken, requires_confirmation_flag = await _run_openai_tool_loop(
-                api_key=curr_key or "local-model",
+                api_key=curr_key,
                 base_url=curr_base,
                 model=curr_model,
                 clean_text=clean_text,
                 session_id=session_id,
                 effective_user_id=effective_user_id,
                 executed_tools=executed_tools,
+                default_headers=curr_headers,
             )
         except Exception as e:
-            logger.error(f"OpenAI turn error: {e}")
-            real_key = os.environ.get("OPENAI_API_KEY", "")
-            if curr_base and real_key.startswith("sk-"):
+            logger.error(f"Primary LLM ({llm_cfg.get('provider')}) turn error: {e}")
+            openai_fb_key = llm_cfg.get("openai_api_key", "")
+            if llm_cfg.get("provider") != "openai" and openai_fb_key:
                 try:
-                    logger.info("Retrying turn with Cloud OpenAI GPT-4o...")
+                    fb_model = os.environ.get("OPENAI_FALLBACK_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+                    logger.info(f"Failing over turn to OpenAI API ({fb_model})...")
                     spoken, requires_confirmation_flag = await _run_openai_tool_loop(
-                        api_key=real_key,
+                        api_key=openai_fb_key,
                         base_url="https://api.openai.com/v1",
-                        model="gpt-4o",
+                        model=fb_model,
                         clean_text=clean_text,
                         session_id=session_id,
                         effective_user_id=effective_user_id,
                         executed_tools=executed_tools,
                     )
+                    curr_model = fb_model
                 except Exception as retry_err:
-                    logger.error(f"Cloud OpenAI failover error: {retry_err}")
+                    logger.error(f"OpenAI API failover error: {retry_err}")
 
     # For specialized action tools like WhatsApp, prioritize the tool's verified spoken message
     for et in executed_tools:
@@ -1358,16 +1398,15 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
                         spoken = "Who would you like me to email, and what is their email address?"
 
             # 8. Universal Web Search Fallback
-            elif (any(re.search(rf"\b{re.escape(w)}\b", lower) for w in [
-                "search", "who", "what", "where", "when", "why", "how", "score", "scores",
-                "news", "match", "vs", "cricket", "weather", "latest", "price", "stock",
-                "information", "find", "update", "updates"
-            ]) or "tell me" in lower or (len(clean_text.split()) >= 3 and not _is_greeting_turn(lower, _normalize_greeting_text(lower)))):
-                search_q = re.sub(r"^(search\s+(for\s+)?|who\s+is\s+|what\s+is\s+|tell\s+me\s+about\s+)", "", clean_text, flags=re.IGNORECASE).strip()
-                res, _ = await _stage_or_execute_tool("web_search", {"query": search_q or clean_text}, session_id, effective_user_id, clean_text)
-                executed_tools.append({"tool": "web_search", "args": {"query": search_q or clean_text}, "result": res})
+            elif (
+                is_web_search_query(clean_text)
+                or is_llm_refusal_or_no_live_data(spoken)
+            ):
+                search_q = extract_web_search_query(clean_text) or clean_text
+                res, _ = await _stage_or_execute_tool("web_search", {"query": search_q}, session_id, effective_user_id, clean_text)
+                executed_tools.append({"tool": "web_search", "args": {"query": search_q}, "result": res})
                 spoken = res.get("spoken") or f"Found search information for '{clean_text}'."
-            else:
+            elif not spoken:
                 spoken = f"I am Nexus AI. You said: '{clean_text}'. How can I help you today?"
 
     if not spoken and executed_tools:
@@ -1393,7 +1432,7 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
                 "news_items": n_res.get("news_items", []),
                 "spoken": n_res.get("spoken", ""),
             })
-        elif tc.get("tool") == "web_search" and isinstance(tc.get("result"), dict) and any(k in clean_text.lower() for k in ["news", "headline", "score", "update"]):
+        elif tc.get("tool") == "web_search" and isinstance(tc.get("result"), dict) and (is_cricket_score_query(clean_text) or any(k in clean_text.lower() for k in ["news", "headline", "score", "update"])):
             s_res = tc["result"]
             await publish_realtime_update("NEWS_UPDATE", {
                 "topic": s_res.get("query", clean_text),
@@ -1432,24 +1471,38 @@ def index_page():
 @app.get("/health")
 @app.get("/api/health")
 def health_check():
-    """Production health & readiness probe for cloud and container orchestrators."""
+    """Production health & readiness probe for cloud PostgreSQL, Redis, Deepgram, and Nemotron 3 Ultra."""
+    from db.models import is_postgres_active
+
     db_status = "ok"
+    table_count = 0
     try:
         from db.models import get_db_connection
         with get_db_connection() as conn:
             conn.execute("SELECT 1;").fetchone()
+        table_count = len(list_database_tables())
     except Exception as e:
         db_status = f"unhealthy: {e}"
 
+    redis_status = redis_health_check()
+    llm_cfg = resolve_llm_config()
+    deepgram_ready = bool(resolve_deepgram_api_key())
+    openai_api_ready = bool(llm_cfg.get("openai_api_key"))
     is_healthy = db_status == "ok"
-    curr_key = os.environ.get("OPENAI_API_KEY", OPENAI_API_KEY)
-    curr_base = os.environ.get("OPENAI_BASE_URL", OPENAI_BASE_URL or "")
-    curr_model = os.environ.get("OPENAI_MODEL", OPENAI_MODEL)
     return {
         "status": "healthy" if is_healthy else "degraded",
         "database": db_status,
-        "model": curr_model,
-        "llm_ready": bool((curr_key and not curr_key.startswith("your-")) or curr_base),
+        "database_backend": "postgresql" if is_postgres_active() else "sqlite-test",
+        "table_count": table_count,
+        "redis": redis_status,
+        "llm_provider": llm_cfg.get("provider"),
+        "model": llm_cfg.get("model"),
+        "llm_ready": llm_cfg.get("configured", False),
+        "openai_api_ready": openai_api_ready,
+        "deepgram_ready": deepgram_ready,
+        "stt_model": os.environ.get("DEEPGRAM_STT_MODEL", "flux-general-en") if deepgram_ready else ("whisper-1" if openai_api_ready else "flux-general-en"),
+        "tts_model": os.environ.get("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en") if deepgram_ready else ("tts-1" if openai_api_ready else "aura-2-andromeda-en"),
+        "orchestrator": "langgraph",
         "service": "AI Assistant",
         "version": "1.0.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1730,6 +1783,7 @@ def livekit_status():
 @app.get("/api/livekit/token")
 def livekit_token(
     room: Optional[str] = None,
+    session_id: Optional[str] = None,
     identity: Optional[str] = None,
     name: Optional[str] = None,
     authorization: Optional[str] = Header(None),
@@ -1748,18 +1802,22 @@ def livekit_token(
 
     user = get_current_user_optional(authorization)
     user_id = user["id"] if user else None
-    user_name = user["username"] if user else (name or _get_active_user_name(user_id))
+    user_name = user["username"] if user else (name or os.environ.get("USER_NAME", "").strip() or "User")
 
-    from db.models import db_get_user_oauth
-    oauth_record = db_get_user_oauth(user_id=str(user_id) if user_id else "guest")
-    connected_email = oauth_record.get("email") if oauth_record else ""
+    connected_email = ""
+    if user_id:
+        from db.models import db_get_user_oauth
+        oauth_record = db_get_user_oauth(user_id=str(user_id))
+        connected_email = oauth_record.get("email") if oauth_record else ""
     bound_user_id = str(user_id) if user_id else "guest"
 
-    room_name = room or "nexus-room"
+    room_name = room or f"voice-{uuid.uuid4().hex[:8]}"
+    effective_session_id = session_id or room_name
     participant_id = identity or f"user-{uuid.uuid4().hex[:6]}"
 
     metadata_dict = {
         "user_id": bound_user_id,
+        "session_id": effective_session_id,
         "email": connected_email or (user.get("email", "") if user else ""),
         "name": user_name,
     }
@@ -1856,9 +1914,18 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
     user_id = user["id"] if user else (req.user_id or "guest")
     sess_id = req.session_id or f"sess-{uuid.uuid4().hex[:8]}"
 
-    use_lg = req.use_langgraph if req.use_langgraph is not None else (
-        os.environ.get("USE_LANGGRAPH", "0").lower() in {"1", "true", "yes"}
-    )
+    llm_cfg = resolve_llm_config()
+    raw_use_lg = os.environ.get("USE_LANGGRAPH", "").strip().lower()
+    if req.use_langgraph is not None:
+        use_lg = req.use_langgraph
+    elif os.environ.get("PYTEST_CURRENT_TEST"):
+        use_lg = bool(llm_cfg.get("configured")) and raw_use_lg not in {"0", "false", "no"}
+    elif raw_use_lg in {"0", "false", "no"}:
+        use_lg = False
+    elif raw_use_lg in {"1", "true", "yes"}:
+        use_lg = True
+    else:
+        use_lg = bool(llm_cfg.get("configured"))
 
     t0 = time.time()
     url_tok = _CLIENT_HANDLES_URLS.set(True)
@@ -1870,6 +1937,7 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
                 message=req.message,
                 session_id=sess_id,
                 user_id=user_id,
+                client_handles_urls=True,
             )
             latency = (time.time() - t0) * 1000.0
 
@@ -1879,15 +1947,48 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
             conf_data = lg_res.get("confirmation_data")
             exec_tools = lg_res.get("tool_calls_executed", [])
 
-            await asyncio.to_thread(
-                db_save_chat_turn,
-                user_id=user_id,
-                session_id=sess_id,
-                user_message=req.message,
-                spoken_reply=spoken_txt,
-                tool_calls=exec_tools,
-                latency_ms=latency,
-            )
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                await asyncio.to_thread(
+                    db_save_chat_turn,
+                    user_id=user_id,
+                    session_id=sess_id,
+                    user_message=req.message,
+                    spoken_reply=spoken_txt,
+                    tool_calls=exec_tools,
+                    latency_ms=latency,
+                )
+            else:
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        db_save_chat_turn,
+                        user_id=user_id,
+                        session_id=sess_id,
+                        user_message=req.message,
+                        spoken_reply=spoken_txt,
+                        tool_calls=exec_tools,
+                        latency_ms=latency,
+                    )
+                )
+
+            for tc in exec_tools:
+                if tc.get("tool") == "get_live_news" and isinstance(tc.get("result"), dict):
+                    n_res = tc["result"]
+                    await publish_realtime_update("NEWS_UPDATE", {
+                        "topic": n_res.get("topic", "top"),
+                        "fetched_at": n_res.get("fetched_at", ""),
+                        "news_items": n_res.get("news_items", []),
+                        "spoken": n_res.get("spoken", ""),
+                    })
+                elif tc.get("tool") == "web_search" and isinstance(tc.get("result"), dict) and (
+                    is_cricket_score_query(req.message) or any(k in req.message.lower() for k in ["news", "headline", "score", "update"])
+                ):
+                    s_res = tc["result"]
+                    await publish_realtime_update("NEWS_UPDATE", {
+                        "topic": s_res.get("query", req.message),
+                        "fetched_at": datetime.now(timezone.utc).strftime("%H:%M UTC"),
+                        "news_items": s_res.get("results", []),
+                        "spoken": s_res.get("spoken", ""),
+                    })
 
             return ChatResponse(
                 spoken_reply=spoken_txt,
@@ -1898,7 +1999,7 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
                 confirmation_question=spoken_txt if needs_conf else None,
                 session_id=sess_id,
                 latency_ms=latency,
-                model=os.environ.get("OPENAI_MODEL", OPENAI_MODEL),
+                model=llm_cfg.get("model"),
             )
 
         result = await process_user_turn(user_text=req.message, session_id=sess_id, user_id=user_id)
@@ -1923,14 +2024,14 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
 
 @app.post("/api/chat/confirm")
 async def chat_confirm_endpoint(req: ConfirmRequest, authorization: Optional[str] = Header(None)):
-    """Resume a paused confirmation flow (classic HITL dispatcher or LangGraph interrupt)."""
+    """Resume a paused confirmation flow (Redis HITL confirmation or LangGraph interrupt)."""
     user = get_current_user_optional(authorization)
     user_id = user["id"] if user else (req.user_id or "guest")
     sess_id = req.session_id
     confirm_text = req.decision or ("yes" if req.approved else "no")
 
-    # 1. First check if classic confirmation dispatcher has a pending action
-    if sess_id in _PENDING_CONFIRMATIONS:
+    # 1. First check if Redis confirmation store has a pending action
+    if await asyncio.to_thread(redis_get_confirmation, sess_id):
         result = await process_user_turn(user_text=confirm_text, session_id=sess_id, user_id=user_id)
         spoken_txt = result.get("spoken_reply", "")
         exec_tools = result.get("tool_calls_executed", [])
@@ -1962,6 +2063,7 @@ async def chat_confirm_endpoint(req: ConfirmRequest, authorization: Optional[str
             decision=confirm_text,
             session_id=sess_id,
             user_id=user_id,
+            client_handles_urls=True,
         )
         if lg_res.get("status") in {"success", "pending_confirmation"}:
             latency = (time.time() - t0) * 1000.0
@@ -2210,71 +2312,138 @@ async def realtime_updates_stream(request: Request):
 
 @app.post("/api/stt")
 async def stt_endpoint(file: UploadFile = File(...)):
-    """Transcribe speech audio file using local faster-whisper or OpenAI Whisper (when allowed)."""
-    from agent.local_voice import _stt_language, is_strict_local_mode, transcribe_audio_local
+    """Transcribe uploaded speech audio via Deepgram REST API (primary) or OpenAI Whisper API fallback."""
+    from agent.llm_config import is_openai_api_key
+
+    deepgram_key = resolve_deepgram_api_key()
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    has_openai = is_openai_api_key(openai_key)
+
+    if not deepgram_key and not has_openai:
+        return {"success": False, "text": "", "error": "DEEPGRAM_API_KEY or OpenAI API key is not configured."}
 
     content = await file.read()
-    curr_key = os.environ.get("OPENAI_API_KEY", OPENAI_API_KEY).strip()
-    if not is_strict_local_mode() and curr_key and curr_key.startswith("sk-"):
+    if not content:
+        return {"success": False, "text": "", "error": "Empty audio payload."}
+
+    if deepgram_key:
+        stt_rest_model = os.environ.get("DEEPGRAM_REST_STT_MODEL", "nova-3").strip() or "nova-3"
+        content_type = file.content_type or "audio/webm"
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+                resp = await client.post(
+                    f"https://api.deepgram.com/v1/listen?model={stt_rest_model}&smart_format=true&language=en",
+                    headers={
+                        "Authorization": f"Token {deepgram_key}",
+                        "Content-Type": content_type,
+                    },
+                    content=content,
+                )
+            if resp.status_code < 400:
+                payload = resp.json()
+                alternatives = (
+                    payload.get("results", {})
+                    .get("channels", [{}])[0]
+                    .get("alternatives", [{}])
+                )
+                transcript = (alternatives[0].get("transcript") or "").strip() if alternatives else ""
+                if transcript:
+                    return {"success": True, "text": transcript, "model": stt_rest_model, "provider": "deepgram"}
+                if not has_openai:
+                    return {"success": False, "text": "", "error": "No speech detected in audio."}
+            else:
+                logger.error(f"Deepgram STT error ({resp.status_code}): {resp.text[:250]}")
+                if not has_openai:
+                    return {"success": False, "text": "", "error": f"Deepgram STT HTTP {resp.status_code}"}
+        except Exception as e:
+            logger.error(f"Deepgram STT error: {e}")
+            if not has_openai:
+                return {"success": False, "text": "", "error": f"Deepgram STT failed: {e}"}
+
+    if has_openai:
         try:
             import io
-            client = _get_async_openai_client(curr_key, "https://api.openai.com/v1")
+            client = _get_async_openai_client(openai_key, "https://api.openai.com/v1")
             audio_io = io.BytesIO(content)
             audio_io.name = file.filename or "speech.webm"
-            tr_kwargs: Dict[str, Any] = {"model": "whisper-1", "file": audio_io}
-            stt_lang = _stt_language()
-            if stt_lang:
-                tr_kwargs["language"] = stt_lang
-            tr = await client.audio.transcriptions.create(**tr_kwargs)
-            text_out = tr.text.strip()
+            tr = await client.audio.transcriptions.create(model="whisper-1", file=audio_io, language="en")
+            text_out = (tr.text or "").strip()
             if text_out:
-                return {"success": True, "text": text_out}
+                return {"success": True, "text": text_out, "model": "whisper-1", "provider": "openai"}
+            return {"success": False, "text": "", "error": "No speech detected in audio."}
         except Exception as e:
-            logger.error(f"Whisper error: {e}")
-
-    # Local Whisper fallback
-    try:
-        text = await asyncio.to_thread(transcribe_audio_local, content)
-        if text:
-            return {"success": True, "text": text}
-    except Exception as e:
-        logger.error(f"Local Whisper error: {e}")
+            logger.error(f"OpenAI Whisper STT error: {e}")
+            return {"success": False, "text": "", "error": f"OpenAI Whisper STT failed: {e}"}
 
     return {"success": False, "text": "", "error": "Could not transcribe speech from audio."}
 
 
 @app.post("/api/tts")
 async def tts_endpoint(req: TTSRequest):
-    """Synthesize text to speech audio using offline Piper, Edge-TTS fallback, or OpenAI TTS."""
-    from agent.local_voice import is_strict_local_mode, synthesize_speech_local_with_format_async
+    """Synthesize speech audio via Deepgram Aura REST API (primary) or OpenAI TTS API fallback."""
+    from agent.llm_config import is_openai_api_key
 
-    curr_key = os.environ.get("OPENAI_API_KEY", OPENAI_API_KEY).strip()
-    if not is_strict_local_mode() and curr_key and curr_key.startswith("sk-"):
+    deepgram_key = resolve_deepgram_api_key()
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    has_openai = is_openai_api_key(openai_key)
+
+    if not deepgram_key and not has_openai:
+        return {
+            "success": False,
+            "audio_base64": "",
+            "format": "mp3",
+            "error": "DEEPGRAM_API_KEY or OpenAI API key is not configured.",
+        }
+
+    text = (req.text or "").strip()
+    if not text:
+        return {"success": False, "audio_base64": "", "format": "mp3", "error": "Empty text."}
+
+    if deepgram_key:
+        default_aura = os.environ.get("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en").strip() or "aura-2-andromeda-en"
+        req_voice = (req.voice or "").strip()
+        model_name = req_voice if req_voice.startswith("aura-") else default_aura
+
         try:
-            client = _get_async_openai_client(curr_key, "https://api.openai.com/v1")
+            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+                resp = await client.post(
+                    f"https://api.deepgram.com/v1/speak?model={model_name}&encoding=mp3",
+                    headers={
+                        "Authorization": f"Token {deepgram_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"text": text},
+                )
+            if resp.status_code < 400:
+                b64 = base64.b64encode(resp.content).decode("utf-8")
+                return {"success": True, "audio_base64": b64, "format": "mp3", "model": model_name, "provider": "deepgram"}
+            logger.error(f"Deepgram Aura TTS error ({resp.status_code}): {resp.text[:250]}")
+            if not has_openai:
+                return {"success": False, "audio_base64": "", "format": "mp3", "error": f"Deepgram TTS HTTP {resp.status_code}"}
+        except Exception as e:
+            logger.error(f"Deepgram Aura TTS error: {e}")
+            if not has_openai:
+                return {"success": False, "audio_base64": "", "format": "mp3", "error": f"Deepgram TTS failed: {e}"}
+
+    if has_openai:
+        try:
+            client = _get_async_openai_client(openai_key, "https://api.openai.com/v1")
+            openai_voice = req.voice if req.voice in {"alloy", "ash", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer"} else os.environ.get("OPENAI_TTS_VOICE", "alloy")
             res = await client.audio.speech.create(
                 model="tts-1",
-                voice=req.voice or "alloy",
-                input=req.text,
+                voice=openai_voice,
+                input=text,
                 speed=req.speed or 1.0,
                 response_format="mp3",
             )
             audio_bytes = await res.aread()
             b64 = base64.b64encode(audio_bytes).decode("utf-8")
-            return {"success": True, "audio_base64": b64, "format": "mp3"}
+            return {"success": True, "audio_base64": b64, "format": "mp3", "model": "tts-1", "provider": "openai"}
         except Exception as e:
-            logger.error(f"TTS error: {e}")
+            logger.error(f"OpenAI TTS error: {e}")
+            return {"success": False, "audio_base64": "", "format": "mp3", "error": f"OpenAI TTS failed: {e}"}
 
-    # Local offline Piper WAV (fast) with Edge-TTS MP3 fallback (unless STRICT_LOCAL_MODE)
-    try:
-        audio_bytes, fmt = await synthesize_speech_local_with_format_async(req.text)
-        if audio_bytes:
-            b64 = base64.b64encode(audio_bytes).decode("utf-8")
-            return {"success": True, "audio_base64": b64, "format": fmt}
-    except Exception as e:
-        logger.error(f"Local TTS error: {e}")
-
-    return {"success": True, "audio_base64": "", "format": "wav"}
+    return {"success": False, "audio_base64": "", "format": "mp3", "error": "TTS unavailable."}
 
 
 # --- WebSocket Streaming Voice Channel ---

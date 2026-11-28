@@ -23,6 +23,7 @@ try:
     import sounddevice as sd
 except (ImportError, OSError):
     sd = None
+import httpx
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -161,46 +162,52 @@ def transcribe_audio(audio_data, samplerate: int = DEFAULT_SAMPLERATE) -> str:
     buf.name = "input_speech.wav"
     buf.seek(0)
 
-    try:
-        from agent.local_voice import _stt_language, is_strict_local_mode
-        strict_local = is_strict_local_mode()
-        stt_lang = _stt_language()
-    except Exception:
-        strict_local = False
-        stt_lang = "en"
+    from agent.llm_config import is_openai_api_key, resolve_deepgram_api_key
 
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if strict_local or not api_key or not api_key.startswith("sk-"):
+    deepgram_key = resolve_deepgram_api_key()
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    has_openai = is_openai_api_key(openai_key)
+
+    if not deepgram_key and not has_openai:
+        logger.warning("Neither DEEPGRAM_API_KEY nor OpenAI API key is configured for CLI STT.")
+        return ""
+
+    if deepgram_key:
+        stt_model = os.environ.get("DEEPGRAM_REST_STT_MODEL", "nova-3").strip() or "nova-3"
         try:
-            from agent.local_voice import transcribe_audio_local
-            return transcribe_audio_local(buf.getvalue())
+            resp = httpx.post(
+                f"https://api.deepgram.com/v1/listen?model={stt_model}&smart_format=true&language=en",
+                headers={
+                    "Authorization": f"Token {deepgram_key}",
+                    "Content-Type": "audio/wav",
+                },
+                content=buf.getvalue(),
+                timeout=20.0,
+            )
+            if resp.status_code < 400:
+                data = resp.json()
+                alts = data.get("results", {}).get("channels", [{}])[0].get("alternatives", [{}])
+                text = (alts[0].get("transcript") or "").strip() if alts else ""
+                if text or not has_openai:
+                    return text
+            else:
+                logger.warning(f"Deepgram STT error ({resp.status_code}): {resp.text[:200]}")
         except Exception as e:
-            logger.warning(f"Local Whisper fallback error: {e}")
-            return ""
+            logger.error(f"Deepgram STT error: {e}")
 
-    try:
-        client = OpenAI(api_key=api_key)
-        tr_kwargs = {"model": "whisper-1", "file": buf}
-        if stt_lang:
-            tr_kwargs["language"] = stt_lang
-        transcription = client.audio.transcriptions.create(**tr_kwargs)
-        return transcription.text.strip()
-    except Exception as e:
-        logger.warning(f"OpenAI Whisper error ({e}); falling back to local Whisper.")
+    if has_openai:
         try:
-            from agent.local_voice import transcribe_audio_local
-            return transcribe_audio_local(buf.getvalue())
-        except Exception as local_err:
-            logger.error(f"Local Whisper fallback error: {local_err}")
-            return ""
+            buf.seek(0)
+            client = OpenAI(api_key=openai_key)
+            tr = client.audio.transcriptions.create(model="whisper-1", file=buf, language="en")
+            return (tr.text or "").strip()
+        except Exception as e:
+            logger.error(f"OpenAI Whisper STT error: {e}")
+    return ""
 
 
-def speak_text(text: str, voice: str = "alloy", use_openai: bool = True) -> None:
-    """Speak text aloud through speaker/headphones.
-    
-    Uses OpenAI high-fidelity TTS-1 with PCM direct playback, local offline Piper TTS,
-    or falls back to Windows native speech synthesis.
-    """
+def speak_text(text: str, voice: str = "aura-2-andromeda-en", use_openai: bool = True) -> None:
+    """Speak text aloud via Deepgram Aura REST TTS, OpenAI TTS-1 fallback, or Windows Speech."""
     clean = clean_spoken_text(text)
     if not clean:
         return
@@ -209,45 +216,51 @@ def speak_text(text: str, voice: str = "alloy", use_openai: bool = True) -> None
         logger.info(f"[Spoken]: {clean}")
         return
 
-    try:
-        from agent.local_voice import is_strict_local_mode
-        strict_local = is_strict_local_mode()
-    except Exception:
-        strict_local = False
+    from agent.llm_config import is_openai_api_key, resolve_deepgram_api_key
 
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not strict_local and use_openai and api_key.startswith("sk-"):
+    deepgram_key = resolve_deepgram_api_key()
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    has_openai = is_openai_api_key(openai_key)
+
+    tts_model = voice if (voice or "").startswith("aura-") else (
+        os.environ.get("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en").strip() or "aura-2-andromeda-en"
+    )
+    if deepgram_key:
         try:
-            client = OpenAI(api_key=api_key)
+            resp = httpx.post(
+                f"https://api.deepgram.com/v1/speak?model={tts_model}&encoding=linear16&sample_rate=24000&container=none",
+                headers={
+                    "Authorization": f"Token {deepgram_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"text": clean},
+                timeout=20.0,
+            )
+            if resp.status_code < 400 and resp.content:
+                audio_array = np.frombuffer(resp.content, dtype=np.int16)
+                sd.play(audio_array, samplerate=24000)
+                sd.wait()
+                return
+            logger.warning(f"Deepgram Aura TTS HTTP {resp.status_code}; checking fallbacks.")
+        except Exception as e:
+            logger.warning(f"Deepgram Aura TTS playback failed: {e}.")
+
+    if use_openai and has_openai:
+        try:
+            oai_voice = voice if voice in {"alloy", "ash", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer"} else os.environ.get("OPENAI_TTS_VOICE", "alloy")
+            client = OpenAI(api_key=openai_key)
             response = client.audio.speech.create(
                 model="tts-1",
-                voice=voice,
+                voice=oai_voice,
                 input=clean,
-                response_format="pcm"
+                response_format="pcm",
             )
-            pcm_bytes = response.content
-            audio_array = np.frombuffer(pcm_bytes, dtype=np.int16)
+            audio_array = np.frombuffer(response.content, dtype=np.int16)
             sd.play(audio_array, samplerate=24000)
             sd.wait()
             return
         except Exception as e:
-            logger.warning(f"OpenAI TTS playback failed: {e}. Trying local Piper TTS.")
-
-    # Local offline Piper ONNX playback
-    try:
-        from agent.local_voice import _get_piper_voice
-        piper_voice = _get_piper_voice()
-        if piper_voice is not None:
-            chunks = list(piper_voice.synthesize(clean))
-            if chunks:
-                pcm_bytes = b"".join(c.audio_int16_bytes for c in chunks if c.audio_int16_bytes)
-                if pcm_bytes:
-                    audio_array = np.frombuffer(pcm_bytes, dtype=np.int16)
-                    sd.play(audio_array, samplerate=chunks[0].sample_rate)
-                    sd.wait()
-                    return
-    except Exception as e:
-        logger.warning(f"Local Piper TTS playback failed: {e}. Falling back to Windows native speech.")
+            logger.warning(f"OpenAI TTS playback failed: {e}. Falling back to Windows speech.")
 
     # Fallback: Windows Speech Synthesis (.NET System.Speech / SAPI)
     try:

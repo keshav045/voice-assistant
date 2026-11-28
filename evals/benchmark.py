@@ -271,25 +271,36 @@ def benchmark_safety_gating() -> Dict[str, Any]:
 
 
 def verify_system_readiness() -> Dict[str, Any]:
-    """Probe SQLite WAL concurrency, OpenAI LLM readiness, Google OAuth, and LiveKit Cloud."""
-    # SQLite WAL
-    wal_active = False
-    with get_db_connection() as conn:
-        row = conn.execute("PRAGMA journal_mode;").fetchone()
-        if row and row[0].lower() in ["wal", "memory"]:
-            wal_active = True
+    """Probe PostgreSQL/test DB concurrency, Redis, Nemotron 3 Ultra, Deepgram, Google OAuth, and LiveKit Cloud."""
+    from db.models import is_postgres_active, list_database_tables
+    from agent.llm_config import resolve_deepgram_api_key, resolve_llm_config
+    from agent.redis_store import redis_health_check
+
+    db_ok = False
+    try:
+        with get_db_connection() as conn:
+            if is_postgres_active():
+                conn.execute("SELECT 1;").fetchone()
+                db_ok = True
+            else:
+                row = conn.execute("PRAGMA journal_mode;").fetchone()
+                if row and str(row[0]).lower() in ["wal", "memory"]:
+                    db_ok = True
+    except Exception:
+        db_ok = False
 
     # Tables verification
     expected_tables = ["chat_history", "tasks", "memory_facts", "reminders", "notes", "users", "user_oauth_tokens"]
-    existing_tables = []
-    with get_db_connection() as conn:
-        cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table';")
-        existing_tables = [r[0] for r in cur.fetchall()]
+    try:
+        existing_tables = list_database_tables()
+    except Exception:
+        existing_tables = []
     tables_ok = all(t in existing_tables for t in expected_tables)
 
     # Cloud Credentials
-    openai_key = os.environ.get("OPENAI_API_KEY", "")
-    openai_ready = bool(openai_key and not openai_key.startswith("your-") and len(openai_key) > 20)
+    llm_ready = bool(resolve_llm_config().get("configured"))
+    redis_ok = bool(redis_health_check().get("connected"))
+    deepgram_ready = bool(resolve_deepgram_api_key())
 
     google_id = os.environ.get("GOOGLE_CLIENT_ID", "")
     google_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "")
@@ -301,12 +312,15 @@ def verify_system_readiness() -> Dict[str, Any]:
     livekit_ready = bool(livekit_url and livekit_key and livekit_secret)
 
     return {
-        "sqlite_wal_mode": wal_active,
+        "database_backend": "postgresql" if is_postgres_active() else "sqlite-test",
+        "db_concurrency_ok": db_ok,
         "database_tables_intact": tables_ok,
-        "openai_llm_ready": openai_ready,
+        "redis_connected": redis_ok,
+        "llm_ready": llm_ready,
+        "deepgram_ready": deepgram_ready,
         "google_oauth_ready": google_ready,
         "livekit_cloud_ready": livekit_ready,
-        "all_ready": wal_active and tables_ok and openai_ready and google_ready and livekit_ready,
+        "all_ready": db_ok and tables_ok and redis_ok and llm_ready and deepgram_ready and google_ready and livekit_ready,
     }
 
 

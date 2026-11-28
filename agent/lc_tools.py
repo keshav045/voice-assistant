@@ -30,6 +30,10 @@ logger = logging.getLogger("nexus.lc_tools")
 
 _CURRENT_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar("lg_user_id", default="guest")
 _CURRENT_USER_QUERY: contextvars.ContextVar[str] = contextvars.ContextVar("lg_user_query", default="")
+_CLIENT_HANDLES_URLS_LC: contextvars.ContextVar[bool] = contextvars.ContextVar("lg_client_handles_urls", default=False)
+_CAPTURED_TOOL_RESULTS: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar(
+    "lg_captured_tool_results", default=None
+)
 
 
 def _resolve_uid(explicit_uid: Optional[str]) -> str:
@@ -37,6 +41,13 @@ def _resolve_uid(explicit_uid: Optional[str]) -> str:
     if clean and clean != "guest":
         return clean
     return _CURRENT_USER_ID.get("guest") or "guest"
+
+
+def _capture_result(tool_name: str, args: Dict[str, Any], result: Dict[str, Any]) -> None:
+    """Record full structured tool output for rich web/LiveKit UI cards."""
+    buf = _CAPTURED_TOOL_RESULTS.get(None)
+    if buf is not None and isinstance(result, dict):
+        buf.append({"tool": tool_name, "args": dict(args), "result": dict(result)})
 
 
 # --- Read-Only Tools (No Interrupt / Safe to Repeat) ---
@@ -51,33 +62,39 @@ def get_live_news(topic: str = "top", max_results: int = 5) -> str:
     """
     try:
         res = search_impl.get_live_news(topic=topic, max_results=max_results)
+        _capture_result("get_live_news", {"topic": topic, "max_results": max_results}, res)
         return res.get("spoken") or str(res)
     except Exception as e:
         return f"Error fetching live news: {e}"
 
 
-@tool
-def search_web(query: str, max_results: int = 5) -> str:
-    """Search Google News and DuckDuckGo for live news, real-time facts, cricket scores, and current events.
-
-    Args:
-        query: Search keywords or topic (e.g. 'latest AI news', 'IND vs NZ cricket score').
-        max_results: Maximum number of search results to retrieve (default 5).
-    """
+def _exec_web_search_impl(tool_label: str, query: str, max_results: int = 5) -> str:
     clean_q = (query or "").strip()
     if not clean_q or clean_q.lower() in {"hello", "hi", "none"}:
         return "What would you like to search for?"
     try:
         res = search_impl.web_search(query=clean_q, max_results=max_results)
+        _capture_result(tool_label, {"query": clean_q, "max_results": max_results}, res)
         return res.get("spoken") or str(res.get("summary") or res)
     except Exception as e:
         return f"Error searching the web: {e}"
 
 
 @tool
+def search_web(query: str, max_results: int = 5) -> str:
+    """Search Google News and DuckDuckGo for live news, real-time facts, cricket scores, weather, prices, and current events.
+
+    Args:
+        query: Search keywords or topic (e.g. 'latest AI news', 'IND vs NZ cricket score', 'weather in Jaipur').
+        max_results: Maximum number of search results to retrieve (default 5).
+    """
+    return _exec_web_search_impl("web_search", query=query, max_results=max_results)
+
+
+@tool
 def web_search(query: str, max_results: int = 5) -> str:
     """Search the web for real-time information, latest news headlines, live cricket scores, and facts."""
-    return search_web.func(query=query, max_results=max_results)
+    return _exec_web_search_impl("web_search", query=query, max_results=max_results)
 
 
 @tool
@@ -111,6 +128,7 @@ def medical_search(medicine_name: str, topic: str = "all", user_query: str = "")
     try:
         eff_query = (user_query or _CURRENT_USER_QUERY.get("") or "").strip() or None
         res = medical_impl.medical_search(medicine_name=clean_m, topic=topic, user_query=eff_query)
+        _capture_result("medical_search", {"medicine_name": clean_m, "topic": topic}, res)
         return res.get("spoken") or str(res.get("summary") or res)
     except Exception as e:
         return f"Error looking up medicine: {e}"
@@ -125,7 +143,9 @@ def open_app(name: str, query: str = "") -> str:
         query: Optional search topic or query (e.g. 'lofi music' for YouTube).
     """
     try:
-        res = launcher_impl.open_app(name=name, query=query)
+        launch_local = not _CLIENT_HANDLES_URLS_LC.get(False)
+        res = launcher_impl.open_app(name=name, query=query, launch_browser=launch_local)
+        _capture_result("open_app", {"name": name, "query": query}, res)
         return res.get("spoken") or f"Opening {name}."
     except Exception as e:
         return f"Error opening application {name}: {e}"
@@ -282,7 +302,9 @@ def send_whatsapp_message(contact_name: str, message: str = "", phone: str = "")
     if not clean_c or clean_c.lower() in {"hello", "none", "me"}:
         return "Please specify the contact name you want to message on WhatsApp."
     try:
-        res = whatsapp_impl.send_whatsapp_message(contact_name=contact_name, message=message, phone=phone)
+        launch_local = not _CLIENT_HANDLES_URLS_LC.get(False)
+        res = whatsapp_impl.send_whatsapp_message(contact_name=contact_name, message=message, phone=phone, launch_browser=launch_local)
+        _capture_result("send_whatsapp_message", {"contact_name": contact_name, "message": message, "phone": phone}, res)
         return res.get("spoken") or f"Sent WhatsApp message to {contact_name}."
     except Exception as e:
         return f"Error sending WhatsApp message: {e}"
@@ -331,6 +353,7 @@ def send_email(
         sender_name=sender_name,
         user_id=_resolve_uid(user_id),
     )
+    _capture_result("send_email", {"to": clean_to, "subject": subject, "description": description}, res)
     return res.get("spoken") or f"Email sent to {clean_to}."
 
 

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -23,6 +25,39 @@ from langchain_core.outputs import LLMResult
 from db.models import db_clear_traces, db_get_trace, db_list_traces, db_record_trace
 
 logger = logging.getLogger("nexus.tracing")
+
+_TRACE_WRITE_QUEUE: queue.Queue = queue.Queue(maxsize=500)
+_TRACE_WORKER_STARTED = False
+_TRACE_WORKER_LOCK = threading.Lock()
+
+
+def _trace_writer_loop() -> None:
+    while True:
+        kwargs = _TRACE_WRITE_QUEUE.get()
+        try:
+            db_record_trace(**kwargs)
+        except Exception as exc:
+            logger.debug(f"Background trace write failed: {exc}")
+        finally:
+            _TRACE_WRITE_QUEUE.task_done()
+
+
+def _record_trace_async(**kwargs: Any) -> None:
+    """Persist traces asynchronously outside pytest so WAN DB RTT never slows live chat/voice."""
+    global _TRACE_WORKER_STARTED
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        db_record_trace(**kwargs)
+        return
+    if not _TRACE_WORKER_STARTED:
+        with _TRACE_WORKER_LOCK:
+            if not _TRACE_WORKER_STARTED:
+                t = threading.Thread(target=_trace_writer_loop, daemon=True, name="nexus-trace-writer")
+                t.start()
+                _TRACE_WORKER_STARTED = True
+    try:
+        _TRACE_WRITE_QUEUE.put_nowait(kwargs)
+    except queue.Full:
+        pass
 
 # Configuration from environment
 LANGSMITH_PROJECT = os.environ.get("LANGSMITH_PROJECT", "nexus-ai-assistant").strip()
@@ -98,7 +133,7 @@ class NexusTracer(BaseCallbackHandler):
         else:
             clean_out = {"output": str(outputs)[:300]}
 
-        db_record_trace(
+        _record_trace_async(
             trace_id=rid,
             session_id=self.session_id,
             user_id=self.user_id,
@@ -129,7 +164,7 @@ class NexusTracer(BaseCallbackHandler):
         meta = span.get("metadata", {})
         meta["error"] = str(error)
 
-        db_record_trace(
+        _record_trace_async(
             trace_id=rid,
             session_id=self.session_id,
             user_id=self.user_id,
@@ -183,7 +218,7 @@ class NexusTracer(BaseCallbackHandler):
         end_t = time.time()
         lat = (end_t - span["start_time"]) * 1000.0
 
-        db_record_trace(
+        _record_trace_async(
             trace_id=rid,
             session_id=self.session_id,
             user_id=self.user_id,
@@ -214,7 +249,7 @@ class NexusTracer(BaseCallbackHandler):
         meta = span.get("metadata", {})
         meta["error"] = str(error)
 
-        db_record_trace(
+        _record_trace_async(
             trace_id=rid,
             session_id=self.session_id,
             user_id=self.user_id,
@@ -272,7 +307,7 @@ class NexusTracer(BaseCallbackHandler):
         if hasattr(response, "llm_output") and response.llm_output:
             meta["token_usage"] = response.llm_output.get("token_usage", {})
 
-        db_record_trace(
+        _record_trace_async(
             trace_id=rid,
             session_id=self.session_id,
             user_id=self.user_id,
@@ -303,7 +338,7 @@ class NexusTracer(BaseCallbackHandler):
         meta = span.get("metadata", {})
         meta["error"] = str(error)
 
-        db_record_trace(
+        _record_trace_async(
             trace_id=rid,
             session_id=self.session_id,
             user_id=self.user_id,
@@ -347,7 +382,7 @@ def trace_span(
     finally:
         end_t = time.time()
         lat = (end_t - start_t) * 1000.0
-        db_record_trace(
+        _record_trace_async(
             trace_id=span_id,
             session_id=session_id,
             user_id=user_id,

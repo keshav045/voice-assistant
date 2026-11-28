@@ -112,4 +112,17 @@ class TestSessionMemory:
         msgs = get_messages_for_prompt("test-clear")
         assert msgs == []
 
+    def test_session_persists_in_redis_backend(self):
+        from agent.redis_store import get_redis_client
+        clear_session("test-redis-sess")
+        add_turn("test-redis-sess", "Hi Redis", "Hello from Redis!")
+        r = get_redis_client()
+        raw = r.get("nexus:session:test-redis-sess")
+        assert raw is not None
+        assert "Hi Redis" in raw
+        msgs = get_messages_for_prompt("test-redis-sess")
+        assert len(msgs) == 2
+        clear_session("test-redis-sess")
+
+
 

@@ -1,96 +1,93 @@
-"""In-process conversation session store.
+"""Redis-backed conversation session buffer.
 
-Keeps the last N messages per session_id. Older messages are summarized
-and stored as a single 'assistant' context block to save tokens.
+Keeps the last N messages per session_id in Redis with TTL and rolling summaries.
 """
 
+import json
 import time
-from collections import defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-# Max messages to keep in full; older ones get summarized
+from agent.redis_store import get_redis_client
+
+# Max messages (user+assistant pairs = MAX_FULL_MESSAGES * 2) to retain verbatim
 MAX_FULL_MESSAGES = 10
-# Max sessions to hold in memory at once (LRU eviction)
-MAX_SESSIONS = 200
-
-# session_id -> {"messages": [...], "summary": str | None, "last_access": float}
-_SESSIONS: Dict[str, Dict[str, Any]] = {}
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 
-def _evict_if_needed() -> None:
-    """Evict the least-recently-used session when over capacity."""
-    if len(_SESSIONS) > MAX_SESSIONS:
-        oldest = min(_SESSIONS, key=lambda sid: _SESSIONS[sid]["last_access"])
-        del _SESSIONS[oldest]
+def _session_key(session_id: str) -> str:
+    return f"nexus:session:{session_id}"
+
+
+def _save_session(session_id: str, sess: Dict[str, Any]) -> None:
+    client = get_redis_client()
+    client.setex(_session_key(session_id), SESSION_TTL_SECONDS, json.dumps(sess))
 
 
 def get_session(session_id: str) -> Dict[str, Any]:
-    """Return or create the session dict for a given session_id."""
-    if session_id not in _SESSIONS:
-        _evict_if_needed()
-        _SESSIONS[session_id] = {
-            "messages": [],
-            "summary": None,
-            "last_access": time.time(),
-        }
-    _SESSIONS[session_id]["last_access"] = time.time()
-    return _SESSIONS[session_id]
+    """Return or initialize session dict in Redis for session_id."""
+    client = get_redis_client()
+    raw = client.get(_session_key(session_id))
+    if raw:
+        try:
+            sess = json.loads(raw)
+            sess["last_access"] = time.time()
+            _save_session(session_id, sess)
+            return sess
+        except Exception:
+            pass
+
+    sess = {
+        "messages": [],
+        "summary": None,
+        "last_access": time.time(),
+    }
+    _save_session(session_id, sess)
+    return sess
 
 
 def get_messages_for_prompt(session_id: str) -> List[Dict[str, str]]:
-    """Return the message list to prepend before the current user turn.
-
-    If there is a conversation summary, it is injected as a single system
-    context message first, followed by the recent full messages.
-    """
+    """Return message history list to prepend before the current user turn."""
     sess = get_session(session_id)
     result: List[Dict[str, str]] = []
 
-    if sess["summary"]:
+    if sess.get("summary"):
         result.append({
             "role": "system",
             "content": f"[Conversation so far]\n{sess['summary']}",
         })
 
-    result.extend(sess["messages"])
+    result.extend(sess.get("messages", []))
     return result
 
 
 def add_turn(session_id: str, user_text: str, assistant_text: str) -> None:
-    """Append a completed user→assistant turn to the session.
-
-    When the message count exceeds MAX_FULL_MESSAGES, the oldest half is
-    collapsed into a plain-text summary and discarded.
-    """
+    """Append a completed user->assistant turn to Redis and summarize older turns if over capacity."""
     sess = get_session(session_id)
-    sess["messages"].append({"role": "user", "content": user_text})
-    sess["messages"].append({"role": "assistant", "content": assistant_text})
+    messages = list(sess.get("messages", []))
+    messages.append({"role": "user", "content": user_text})
+    messages.append({"role": "assistant", "content": assistant_text})
 
-    # Compact old messages into summary when buffer is full
-    if len(sess["messages"]) > MAX_FULL_MESSAGES * 2:
-        half = MAX_FULL_MESSAGES  # number of messages to collapse
-        old = sess["messages"][:half]
-        sess["messages"] = sess["messages"][half:]
+    if len(messages) > MAX_FULL_MESSAGES * 2:
+        half = MAX_FULL_MESSAGES
+        old = messages[:half]
+        messages = messages[half:]
 
-        # Build simple text summary of old messages
         lines = []
         for m in old:
             prefix = "User" if m["role"] == "user" else "Assistant"
             lines.append(f"{prefix}: {m['content'][:200]}")
 
         new_summary = "\n".join(lines)
-        if sess["summary"]:
-            sess["summary"] = sess["summary"] + "\n" + new_summary
-        else:
-            sess["summary"] = new_summary
+        summary = (sess["summary"] + "\n" + new_summary) if sess.get("summary") else new_summary
+        if len(summary) > 2000:
+            summary = summary[-2000:]
+        sess["summary"] = summary
 
-        # Cap summary length
-        if len(sess["summary"]) > 2000:
-            sess["summary"] = sess["summary"][-2000:]
+    sess["messages"] = messages
+    sess["last_access"] = time.time()
+    _save_session(session_id, sess)
 
 
 def clear_session(session_id: str) -> None:
-    """Clear all messages and summary for a session."""
-    if session_id in _SESSIONS:
-        del _SESSIONS[session_id]
-
+    """Delete all messages and summary for a session from Redis."""
+    get_redis_client().delete(_session_key(session_id))

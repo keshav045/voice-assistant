@@ -130,8 +130,8 @@ async def test_livekit_local_whisper_no_metadata_errors():
 
 
 @pytest.mark.asyncio
-async def test_livekit_workshop_agents_and_consent_tasks():
-    """Verify FallbackAdapter builder, AgentTask consent tasks, and specialized handoff agents."""
+async def test_livekit_workshop_agents_and_consent_tasks(monkeypatch):
+    """Verify Deepgram+Nemotron builder, AgentTask consent tasks, and specialized handoff agents."""
     from livekit.plugins import silero
     from agent.livekit_worker import (
         ActionConsentTask,
@@ -142,6 +142,9 @@ async def test_livekit_workshop_agents_and_consent_tasks():
         NexusVoiceAgent,
         _build_resilient_engines,
     )
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test-key-workshop")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-workshop")
 
     tool_names = [t.info.name for t in LIVEKIT_TOOLS]
     assert "get_live_news" in tool_names
@@ -248,8 +251,8 @@ def test_uncalled_email_recipient_extraction():
 
 @pytest.mark.asyncio
 async def test_livekit_calculator_time_and_qwen3_fallback_config(monkeypatch):
-    """Verify LiveKit calculator/time tools and ensure qwen3 fallback keeps think=False."""
-    from livekit.plugins import silero
+    """Verify LiveKit calculator/time tools and FallbackAdapter config for Nemotron 3 Ultra + OpenAI API."""
+    from livekit.plugins import deepgram, silero
     from agent.livekit_worker import calculator, get_current_time, _build_resilient_engines
 
     calc_out = await calculator("18% gst on 1250")
@@ -258,20 +261,21 @@ async def test_livekit_calculator_time_and_qwen3_fallback_config(monkeypatch):
     time_out = await get_current_time("Asia/Kolkata")
     assert "Asia/Kolkata" in time_out
 
-    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
-    monkeypatch.setenv("OPENAI_API_KEY", "ollama")
-    monkeypatch.setenv("OPENAI_MODEL", "qwen2.5:1.5b")
-    monkeypatch.setenv("FALLBACK_LLM_MODEL", "qwen3:1.7b")
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test-key-fallback")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-primary")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-fallback-key")
+    monkeypatch.delenv("FALLBACK_LLM_MODEL", raising=False)
 
     vad = silero.VAD.load()
-    _, llm_engine, _ = _build_resilient_engines(vad)
-    # FallbackAdapter holds primary and fallback LLM instances
+    stt_engine, llm_engine, tts_engine = _build_resilient_engines(vad)
+    assert stt_engine is not None and tts_engine is not None
+    # FallbackAdapter holds primary Nemotron and secondary OpenAI LLM instances
     fallback_llms = getattr(llm_engine, "_llm_instances", None) or getattr(llm_engine, "llms", [])
-    qwen3_llms = [m for m in fallback_llms if getattr(m, "model", "") == "qwen3:1.7b"]
-    if qwen3_llms:
-        extra_opts = getattr(qwen3_llms[0], "_opts", None)
-        extra_body = getattr(extra_opts, "extra_body", None) or {}
-        assert extra_body.get("think") is False
+    models = [getattr(m, "model", "") for m in fallback_llms]
+    assert "nvidia/nemotron-3-ultra-550b-a55b:free" in models
+    assert any(m.startswith("gpt-") for m in models)
 
 
 @pytest.mark.asyncio

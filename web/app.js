@@ -59,6 +59,7 @@ function initRealtimeStream() {
 }
 
 const _seenNewsUpdateKeys = new Set();
+let _lastAssistantSpokenAt = 0;
 
 function handleRealtimeUpdateEvent(eventObj) {
   if (!eventObj || !eventObj.type) return;
@@ -70,10 +71,11 @@ function handleRealtimeUpdateEvent(eventObj) {
   } else if (eventObj.type === "NEWS_UPDATE") {
     const items = Array.isArray(data.news_items) ? data.news_items : [];
     const dedupKey = `${data.topic || "top"}::${data.fetched_at || ""}::${items.length}`;
-    if (items.length > 0 && !_seenNewsUpdateKeys.has(dedupKey)) {
+    const recentlyRendered = (Date.now() - _lastAssistantSpokenAt) < 2500;
+    if (items.length > 0 && !_seenNewsUpdateKeys.has(dedupKey) && !recentlyRendered) {
       _seenNewsUpdateKeys.add(dedupKey);
       if (data.spoken) {
-        appendAssistantBubble(data.spoken, [{ tool: "get_live_news", args: { topic: data.topic || "top" }, result: data }]);
+        appendAssistantBubble(data.spoken, [{ tool: "web_search", args: { query: data.topic || "Live" }, result: data }]);
       }
     }
   } else if (eventObj.type === "ESCALATION_EVENT") {
@@ -726,7 +728,7 @@ async function submitChatTurn(textOverride) {
 
     const latLabel = document.getElementById("turn-latency-label");
     if (latLabel && data.latency_ms) {
-      const modelName = data.model || "qwen2.5:1.5b (Local Ollama)";
+      const modelName = data.model || "Nemotron 3 Ultra • LangGraph";
       latLabel.innerText = `Turn: ${data.latency_ms}ms • Model: ${modelName}`;
     }
 
@@ -846,6 +848,7 @@ function appendUserBubble(text) {
 }
 
 function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
+  _lastAssistantSpokenAt = Date.now();
   const container = document.getElementById("chat-messages");
   if (!container) return;
 
@@ -864,7 +867,11 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
         return `Launched: ${tgt}`;
       }
       if (tc.tool === "get_live_news") return `Live News: ${tc.args?.topic || tc.result?.topic || "Top"}`;
-      if (tc.tool === "web_search") return "Live Cricket & Web Search";
+      if (tc.tool === "web_search" || tc.tool === "search_web") {
+        const qStr = `${tc.args?.query || tc.result?.query || ""}`.toLowerCase();
+        const isCricket = /\b(cricket|ipl|scorecard|cricinfo|ind\s+vs|vs\s+nz)\b/.test(qStr) || String(tc.result?.spoken || "").includes("Live Cricket Score");
+        return isCricket ? "Live Cricket & Web Search" : "Web Search";
+      }
       if (tc.tool === "escalation") return "Specialist Escalation";
       if (tc.tool === "calculator") return "Math Calculator";
       if (tc.tool === "medical_search") return `Medical: ${tc.result?.medicine_name || tc.args?.medicine_name || "Clinical Info"}`;
@@ -884,24 +891,32 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
   let richCardHtml = "";
   if (toolCalls && toolCalls.length > 0) {
     for (const tc of toolCalls) {
-      if ((tc.tool === "get_live_news" || tc.tool === "web_search") && tc.result) {
+      if ((tc.tool === "get_live_news" || tc.tool === "web_search" || tc.tool === "search_web") && tc.result) {
         const newsList = tc.result.news_items || tc.result.results || [];
         if (newsList.length > 0) {
-          const rows = newsList.slice(0, 4).map(item => `
+          const cardTitle = tc.tool === "get_live_news"
+            ? `Real-Time Updates (${tc.result.topic || tc.args?.query || "Live"})`
+            : `Search Results (${tc.args?.query || tc.result.query || "Web"})`;
+          const rows = newsList.slice(0, 4).map(item => {
+            const titleTxt = item.title || "";
+            const snipTxt = item.snippet && item.snippet !== titleTxt && !item.snippet.startsWith(titleTxt.slice(0, 35)) ? item.snippet : "";
+            return `
             <a href="${escapeHtml(item.source || '#')}" target="_blank" rel="noopener noreferrer" class="block p-2 rounded-lg bg-surface-container-low/70 hover:bg-surface-container transition-colors border border-surface-container">
-              <div class="text-xs font-semibold text-on-surface leading-snug">${escapeHtml(item.title || "")}</div>
+              <div class="text-xs font-semibold text-on-surface leading-snug">${escapeHtml(titleTxt)}</div>
+              ${snipTxt ? `<div class="text-[11px] text-on-surface-variant leading-snug mt-0.5 line-clamp-2">${escapeHtml(snipTxt)}</div>` : ""}
               <div class="flex items-center justify-between gap-2 mt-1 text-[10px] text-on-surface-variant">
                 <span>${escapeHtml(item.publisher || "Source")}</span>
                 <span>${escapeHtml(item.relative_time || tc.result.fetched_at || "Live")}</span>
               </div>
             </a>
-          `).join("");
+          `;
+          }).join("");
           richCardHtml += `
             <div class="mt-2 p-3 rounded-xl bg-surface-container-lowest border border-surface-container-high shadow-xs flex flex-col gap-2 max-w-md">
               <div class="flex items-center justify-between border-b border-surface-container pb-1.5">
                 <span class="font-bold text-xs text-primary flex items-center gap-1">
-                  <span class="material-symbols-outlined text-[15px]">newspaper</span>
-                  Real-Time Updates (${escapeHtml(tc.result.topic || tc.args?.query || "Live")})
+                  <span class="material-symbols-outlined text-[15px]">${tc.tool === "get_live_news" ? "newspaper" : "travel_explore"}</span>
+                  ${escapeHtml(cardTitle)}
                 </span>
                 <span class="text-[10px] text-on-surface-variant">${escapeHtml(tc.result.fetched_at || "Live")}</span>
               </div>
@@ -1203,19 +1218,20 @@ async function connectLiveKit() {
       pill.className = "text-[9px] px-2 py-0.5 rounded-full font-semibold bg-amber-100 text-amber-800 border border-amber-200";
     }
 
-    // 1. Fetch room token from backend linked to current chat session
-    const res = await fetch(`/api/livekit/token?room=${encodeURIComponent(currentSessionId)}`, {
-      headers: authToken ? { "Authorization": `Bearer ${authToken}` } : {},
-    });
+    // 1. Fetch room token for a fresh WebRTC room linked to the active chat session
+    const lkRoomName = "voice-" + currentSessionId + "-" + Math.random().toString(36).substring(2, 6);
+    const res = await fetch(
+      `/api/livekit/token?room=${encodeURIComponent(lkRoomName)}&session_id=${encodeURIComponent(currentSessionId)}`,
+      {
+        headers: authToken ? { "Authorization": `Bearer ${authToken}` } : {},
+      }
+    );
     const data = await res.json();
 
     if (!data.success) {
       alert("LiveKit WebRTC Configuration Required:\n\n" + (data.message || "Please configure LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET in your .env file.\n\nThen start the LiveKit Agent worker with:\npython run_livekit.py dev"));
       resetLiveKitUI();
       return;
-    }
-    if (data.room) {
-      currentSessionId = data.room;
     }
 
     // 2. Initialize LiveKit Room

@@ -16,13 +16,33 @@ os.environ["DB_PATH"] = _TEST_DB_PATH
 os.environ["SQLITE_DB_PATH"] = _TEST_DB_PATH
 os.environ["NEXUS_TEST_CHECKPOINTS_DB_PATH"] = _TEST_CHECKPOINTS_PATH
 os.environ["CHECKPOINTS_DB_PATH"] = _TEST_CHECKPOINTS_PATH
+os.environ.setdefault("NEXUS_TEST_USE_FAKEREDIS", "1")
 os.environ.setdefault("DEFAULT_TIMEZONE", "Asia/Kolkata")
+
+# Isolate unit tests from live .env API keys so tests never hit paid/rate-limited cloud APIs unless opted in via monkeypatch
+for _k in (
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "NVIDIA_API_KEY",
+    "DEEPGRAM_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_MODEL",
+    "FALLBACK_LLM_MODEL",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+):
+    os.environ[_k] = ""
 
 
 def _cleanup_test_tempdir() -> None:
     try:
         from agent.persistence import reset_checkpointer
         reset_checkpointer()
+    except Exception:
+        pass
+    try:
+        from agent.redis_store import reset_redis_client
+        reset_redis_client()
     except Exception:
         pass
     shutil.rmtree(_TEST_TEMP_DIR, ignore_errors=True)

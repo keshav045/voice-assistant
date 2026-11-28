@@ -230,18 +230,112 @@ def _clean_html_text(text: str) -> str:
     return clean
 
 
+_CRICKET_TEAMS: Dict[str, List[str]] = {
+    "india": ["ind", "india"],
+    "new zealand": ["nz", "new zealand"],
+    "australia": ["aus", "australia"],
+    "england": ["eng", "england"],
+    "pakistan": ["pak", "pakistan"],
+    "south africa": ["sa", "south africa"],
+    "sri lanka": ["sl", "sri lanka"],
+    "west indies": ["wi", "west indies"],
+    "bangladesh": ["ban", "bangladesh"],
+    "afghanistan": ["afg", "afghanistan"],
+    "ireland": ["ire", "ireland"],
+    "zimbabwe": ["zim", "zimbabwe"],
+}
+
+_CRICKET_SHORT_TEAM_CODES = (
+    "ind|india|nz|new zealand|aus|australia|eng|england|pak|pakistan|"
+    "sa|south africa|sl|sri lanka|wi|west indies|ban|bangladesh|afg|afghanistan|"
+    "ire|ireland|zim|zimbabwe|csk|rcb|mi|kkr|srh|dc|rr|pbks|lsg|gt"
+)
+
+
+def _has_shorthand_new_zealand(lower_q: str) -> bool:
+    """Detect truncated 'new' as New Zealand only inside a cricket matchup (e.g. 'ind vs new')."""
+    if re.search(r"\b(?:nz|new zealand)\b", lower_q):
+        return True
+    return bool(
+        re.search(rf"\b(?:{_CRICKET_SHORT_TEAM_CODES})\s+(?:vs|versus|v)\s+new\b", lower_q)
+        or re.search(rf"\bnew\s+(?:vs|versus|v)\s+(?:{_CRICKET_SHORT_TEAM_CODES})\b", lower_q)
+    )
+
+
+def _extract_mentioned_cricket_teams(lower_q: str) -> List[str]:
+    """Return canonical cricket team names mentioned in a lowercased query."""
+    mentioned = [
+        name for name, aliases in _CRICKET_TEAMS.items()
+        if any(re.search(rf"\b{re.escape(a)}\b", lower_q) for a in aliases)
+    ]
+    if "new zealand" not in mentioned and _has_shorthand_new_zealand(lower_q):
+        mentioned.append("new zealand")
+    return mentioned
+
+
+def _expand_cricket_search_query(query: str) -> str:
+    """Normalize shorthand cricket terms (e.g. 'ind vs new livescorecard') for news and web search."""
+    q = query.strip()
+
+    def _repl_score_kw(match: re.Match) -> str:
+        tok = match.group(0).lower()
+        return "live cricket scorecard" if "card" in tok else "live cricket score"
+
+    q = re.sub(r"live\s*score\s*cards?|\blivescores?\b|\bscore\s*cards?\b", _repl_score_kw, q, flags=re.IGNORECASE)
+    if _has_shorthand_new_zealand(q.lower()) and "new zealand" not in q.lower():
+        q = re.sub(r"\b(vs|versus|v)\s+new\b", r"\1 New Zealand", q, flags=re.IGNORECASE)
+        q = re.sub(r"\bnew\s+(vs|versus|v)\b", r"New Zealand \1", q, flags=re.IGNORECASE)
+    for canonical, aliases in _CRICKET_TEAMS.items():
+        display = canonical.title()
+        for alias in aliases:
+            if len(alias) <= 3:
+                q = re.sub(rf"\b{re.escape(alias)}\b", display, q, flags=re.IGNORECASE)
+    lower_expanded = q.lower()
+    if "cricket" not in lower_expanded and "score" not in lower_expanded:
+        q = f"{q} live cricket score"
+    elif "cricket" not in lower_expanded:
+        q = f"{q} cricket"
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def _format_cricinfo_score(raw_title: str) -> str:
+    """Format Cricinfo RSS title (e.g. 'New Zealand 356/10 v India 116/6 *') cleanly for speech and LLMs."""
+    parts = re.split(r"\s+v\s+", raw_title.strip(), maxsplit=1)
+
+    def _fmt_side(side: str) -> str:
+        batting = "*" in side
+        cleaned = side.replace("*", "").strip()
+        cleaned = re.sub(r"(\d+)/(\d+)", r"\1 for \2", cleaned)
+        return f"{cleaned} (batting)" if batting else cleaned
+
+    if len(parts) == 2:
+        return f"Live Cricket Score: {_fmt_side(parts[0])} versus {_fmt_side(parts[1])}."
+    return f"Live Cricket Score: {_fmt_side(raw_title)}."
+
+
+def _matches_cricket_teams(text_lower: str, mentioned_teams: List[str], require_all: bool = True) -> bool:
+    """Check whether text mentions the requested cricket teams using canonical aliases."""
+    if not mentioned_teams:
+        return True
+    checks = (
+        any(re.search(rf"\b{re.escape(a)}\b", text_lower) for a in _CRICKET_TEAMS[team])
+        for team in mentioned_teams
+        if team in _CRICKET_TEAMS
+    )
+    return all(checks) if require_all else any(checks)
+
+
 def is_cricket_score_query(query: str) -> bool:
-    """Detect if the query is specifically asking for cricket scores or match updates."""
-    q = query.lower()
-    # Explicit cricket sports keywords
-    if re.search(r"\b(cricket|scorecard|ipl|t20|odi|cricinfo|stump|innings|wickets?|overs?)\b", q):
+    """Detect if the query is asking for cricket scores, scorecards, or team match updates."""
+    q = (query or "").lower()
+    if re.search(r"(?:live\s*score\w*|score\s*cards?)|\b(?:cricket|ipl|t20|odi|test\s*match|cricinfo|cricbuzz|stumps?|innings|wickets?|overs?)\b", q):
         return True
-    # 'score' or 'live score' with cricket/team context
-    if re.search(r"\bscores?\b", q) and re.search(r"\b(ind|india|nz|new zealand|aus|australia|eng|england|pak|pakistan|sa|south africa|match|live)\b", q):
+    mentioned = _extract_mentioned_cricket_teams(q)
+    if re.search(r"\bscores?\b", q) and (mentioned or re.search(r"\b(?:match|live)\b", q)):
         return True
-    # Matchup pattern: e.g. "ind vs nz" or "india vs new zealand"
-    if re.search(r"\b(ind|india|nz|aus|eng|pak|sa|csk|rcb|mi|kkr)\s+(vs|versus)\s+(nz|ind|aus|eng|pak|sa|csk|rcb|mi|kkr)\b", q):
-        return True
+    if re.search(rf"\b(?:{_CRICKET_SHORT_TEAM_CODES}|new)\s+(?:vs|versus|v)\s+(?:{_CRICKET_SHORT_TEAM_CODES}|new)\b", q):
+        if not re.fullmatch(r".*\bnew\s+(?:vs|versus|v)\s+new\b.*", q):
+            return len(mentioned) >= 2 or bool(re.search(rf"\b(?:{_CRICKET_SHORT_TEAM_CODES})\b", q))
     return False
 
 
@@ -259,23 +353,7 @@ def fetch_cricinfo_scores(query: str) -> List[Dict[str, Any]]:
             items = re.findall(r"<item>(.*?)</item>", xml, re.DOTALL)
             results = []
 
-            # Team alias mapping
-            teams = {
-                "india": ["ind", "india"],
-                "new zealand": ["nz", "new zealand"],
-                "australia": ["aus", "australia"],
-                "england": ["eng", "england"],
-                "pakistan": ["pak", "pakistan"],
-                "south africa": ["sa", "south africa"],
-                "sri lanka": ["sl", "sri lanka"],
-                "west indies": ["wi", "west indies"],
-                "bangladesh": ["ban", "bangladesh"],
-                "afghanistan": ["afg", "afghanistan"],
-            }
-            mentioned_teams = [
-                name for name, aliases in teams.items()
-                if any(re.search(rf"\b{re.escape(a)}\b", lower) for a in aliases)
-            ]
+            mentioned_teams = _extract_mentioned_cricket_teams(lower)
 
             for it in items:
                 t = re.search(r"<title>(.*?)</title>", it)
@@ -285,24 +363,20 @@ def fetch_cricinfo_scores(query: str) -> List[Dict[str, Any]]:
                     link = l.group(1).strip() if l else "https://www.espncricinfo.com"
                     t_lower = title.lower()
 
-                    matched = False
-                    if len(mentioned_teams) >= 2:
-                        matched = all(
-                            any(re.search(rf"\b{re.escape(a)}\b", t_lower) for a in teams[team])
-                            for team in mentioned_teams
-                        )
-                    elif len(mentioned_teams) == 1:
-                        matched = any(
-                            re.search(rf"\b{re.escape(a)}\b", t_lower) for a in teams[mentioned_teams[0]]
-                        )
-                    elif re.search(r"\b(cricket|live score|scorecard|ipl)\b", lower):
+                    if mentioned_teams:
+                        matched = _matches_cricket_teams(t_lower, mentioned_teams, require_all=(len(mentioned_teams) >= 2))
+                    elif re.search(r"\b(?:cricket|ipl)\b|(?:live\s*score|score\s*card)", lower):
                         matched = True
+                    else:
+                        matched = False
 
                     if matched:
                         results.append({
                             "title": title,
-                            "snippet": f"Live Cricket Score: {title}",
+                            "snippet": _format_cricinfo_score(title),
                             "source": link,
+                            "publisher": "ESPNcricinfo Live",
+                            "relative_time": "Live",
                         })
             return results
     except Exception:
@@ -323,6 +397,7 @@ def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
         limit = 5
 
     is_cricket = is_cricket_score_query(clean_query)
+    search_query = _expand_cricket_search_query(clean_query) if is_cricket else clean_query
     is_news_like = bool(
         is_cricket
         or re.search(r"\b(news|latest|headline|today|breaking|update|score|match|live|weather)\b", clean_query.lower())
@@ -333,7 +408,7 @@ def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
 
     def _run_rss() -> List[Dict[str, Any]]:
         try:
-            return _fetch_google_news_rss(clean_query, max_items=limit)
+            return _fetch_google_news_rss(search_query, max_items=limit)
         except Exception:
             return []
 
@@ -350,15 +425,34 @@ def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
                     from duckduckgo_search import DDGS
                 _ddg_backend = "lite"
             with DDGS() as ddgs:
-                ddg_results = list(ddgs.text(clean_query, backend=_ddg_backend, max_results=limit))
+                ddg_results = list(ddgs.text(search_query, backend=_ddg_backend, max_results=limit))
                 for r in ddg_results:
                     t = _clean_html_text(r.get("title", ""))
                     b = _clean_html_text(r.get("body", ""))
                     h = r.get("href", "")
                     if b:
-                        items.append({"title": t, "snippet": b, "source": h})
+                        items.append({"title": t, "snippet": b, "source": h, "publisher": "Web Search"})
         except Exception:
             pass
+        if not items:
+            try:
+                import json
+                ia_url = f"https://api.duckduckgo.com/?q={urllib.parse.quote(search_query)}&format=json&no_html=1&skip_disambig=1"
+                req = urllib.request.Request(ia_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                abstract = _clean_html_text(payload.get("AbstractText", ""))
+                heading = _clean_html_text(payload.get("Heading", "")) or search_query
+                abs_url = payload.get("AbstractURL", "") or "https://duckduckgo.com"
+                if abstract:
+                    items.append({
+                        "title": heading,
+                        "snippet": abstract,
+                        "source": abs_url,
+                        "publisher": payload.get("AbstractSource") or "DuckDuckGo Instant Answer",
+                    })
+            except Exception:
+                pass
         return items
 
     cric_matches: List[Dict[str, Any]] = []
@@ -375,10 +469,19 @@ def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
         news_items = fut_rss.result()
         ddg_items = fut_ddg.result()
 
-    # Order priority cleanly: live cricket > news/ddg depending on query intent
+    # Order priority cleanly: live cricket > team-matched news/ddg depending on query intent
     snippets: List[Dict[str, Any]] = []
     snippets.extend(cric_matches)
-    if is_news_like:
+    if is_cricket:
+        mentioned = _extract_mentioned_cricket_teams(clean_query.lower())
+        if len(mentioned) >= 2:
+            both_teams = [s for s in news_items + ddg_items if _matches_cricket_teams((s.get("title", "") + " " + s.get("snippet", "")).lower(), mentioned, require_all=True)]
+            rest_items = [s for s in news_items + ddg_items if s not in both_teams]
+            snippets.extend(both_teams if both_teams else rest_items)
+        else:
+            snippets.extend(news_items)
+            snippets.extend(ddg_items)
+    elif is_news_like:
         snippets.extend(news_items)
         snippets.extend(ddg_items)
     else:
@@ -398,12 +501,16 @@ def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
         final_results = unique_snippets[:limit]
         spoken_parts = []
         for s in final_results[:3]:
-            if s["snippet"].startswith("Live Cricket Score"):
-                spoken_parts.append(s["snippet"])
-            elif s["title"] in s["snippet"]:
-                spoken_parts.append(s["snippet"])
+            title_s = s.get("title", "")
+            snip_s = s.get("snippet", "")
+            if snip_s.startswith("Live Cricket Score"):
+                spoken_parts.append(snip_s)
+            elif title_s in snip_s:
+                spoken_parts.append(snip_s)
+            elif title_s and re.sub(r"[^a-z0-9]+", " ", title_s.lower()).strip()[:40] in re.sub(r"[^a-z0-9]+", " ", snip_s.lower()).strip():
+                spoken_parts.append(title_s)
             else:
-                spoken_parts.append(f"{s['title']}: {s['snippet']}")
+                spoken_parts.append(f"{title_s}: {snip_s}" if title_s else snip_s)
         spoken_summary = " ".join(spoken_parts[:2])
         return {
             "success": True,
@@ -420,3 +527,117 @@ def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
         "results": [],
         "spoken": f"I searched for {clean_query} but found no matching results right now.",
     }
+
+
+def is_personal_or_conversational_query(text: str) -> bool:
+    """Return True for personal memory/identity recall, self-introductions, or assistant chitchat."""
+    clean = (text or "").strip()
+    lower = clean.lower()
+    if not clean:
+        return False
+
+    # Explicit search overrides or live-domain keywords should still use web search
+    if any(lower.startswith(p) for p in ("search ", "serch ", "look up ", "lookup ", "google ")):
+        return False
+    if any(re.search(rf"\b{re.escape(w)}\b", lower) for w in (
+        "weather", "temperature", "forecast", "price", "stock", "bitcoin", "crypto",
+        "news", "headline", "headlines", "breaking", "score", "scores", "scorecard",
+        "livescore", "livescorecard", "vs", "versus", "cricket", "match",
+    )):
+        return False
+
+    personal_patterns = [
+        r"^(?:hi|hello|hey)?\s*(?:my\s+name\s+is|i\s+am|i'm|call\s+me)\s+[a-zA-Z]+",
+        r"\b(?:what(?:'s|\s+is|\s+was|\s+are)?\s+my\b|who\s+am\s+i\b|who\s+is\s+my\b)",
+        r"\b(?:where\s+(?:am\s+i|do\s+i|did\s+i)|what\s+did\s+i|did\s+i\s+(?:just\s+)?say|i\s+just\s+said)\b",
+        r"\b(?:do\s+you\s+(?:remember|know)\s+(?:my|me|what\s+i)|about\s+me\b|about\s+myself\b)",
+        r"\b(?:what(?:'s|\s+is)\s+your\s+name|who\s+are\s+you|who\s+(?:made|created|built)\s+you|what\s+can\s+you\s+do|how\s+(?:can|do)\s+you\s+help|tell\s+me\s+a\s+joke)\b",
+    ]
+    return any(re.search(pat, lower) for pat in personal_patterns)
+
+
+def is_web_search_query(text: str) -> bool:
+    """Return True when a user prompt is an explicit search, live info, sports, weather, or web fact query."""
+    clean = (text or "").strip()
+    lower = clean.lower()
+    if not clean:
+        return False
+
+    greetings = {
+        "hello", "hi", "hey", "hola", "namaste", "sup", "yo",
+        "good morning", "good afternoon", "good evening", "good night",
+        "how are you", "how are you doing", "what's up", "whats up",
+        "who are you", "what can you do", "help", "thanks", "thank you",
+        "ok", "okay", "cool", "great", "nice", "bye", "goodbye", "yes", "no",
+    }
+    if lower in greetings or re.sub(r"[^a-z\s]", "", lower).strip() in greetings:
+        return False
+    if is_personal_or_conversational_query(clean):
+        return False
+
+    if "@" in clean or any(k in lower for k in ["email", "emails", "mail", "gmail", "inbox", "draft reply", "summarize email"]):
+        return False
+    if any(k in lower for k in ["my docs", "search docs", "search my docs", "whatsapp", "youtube", "spotify", "linkedin", "github", "notepad", "explorer"]):
+        return False
+    if any(lower.startswith(k) for k in ["open ", "launch ", "start ", "run python:", "add task", "add a task", "add a high", "delete task", "complete task", "mark task", "remember ", "forget ", "schedule ", "create event", "book "]):
+        return False
+    if any(k in lower for k in ["on my calendar", "free slot", "pending tasks", "completed tasks", "favourite colour", "favorite color", "favourite color", "favorite colour"]):
+        return False
+    if any(re.search(rf"\b{re.escape(k)}\b", lower) for k in ["calculate", "math", "sqrt", "percent", "discount"]) and any(c.isdigit() for c in clean):
+        return False
+    if re.search(r"\d\s*[+\-*/%]\s*\d|\*\*", lower):
+        return False
+    if any(w in lower for w in [
+        "medicine", "tablet", "capsule", "drug", "dosage", "dose", "side effect",
+        "precaution", "paracetamol", "dolo", "ibuprofen", "crocin", "metformin",
+        "amoxicillin", "azithromycin", "omeprazole", "pantoprazole", "pan 40", "cetirizine", "aspirin", "atorvastatin",
+    ]):
+        return False
+    if ("time" in lower and any(w in lower for w in ["what", "tell", "current", "now", "is"]) and "weather" not in lower) or lower in {"time", "current time", "what time is it"}:
+        return False
+
+    if is_cricket_score_query(clean):
+        return True
+    if any(lower.startswith(p) for p in ["search ", "serch ", "look up ", "lookup ", "google ", "find ", "tell me about "]):
+        return True
+    if any(p in lower for p in ["search for ", "search the web", "web search", "live score", "scorecard", "tell me "]):
+        return True
+
+    live_or_fact_words = [
+        "search", "serch", "score", "scores", "scorecard", "livescore", "livescorecard",
+        "weather", "temperature", "forecast", "price", "stock", "bitcoin", "crypto",
+        "news", "headline", "headlines", "breaking", "latest", "live", "match", "vs", "versus",
+        "who", "what", "when", "where", "why", "how",
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", lower) for w in live_or_fact_words)
+
+
+def extract_web_search_query(text: str) -> str:
+    """Extract clean search keywords from conversational search prompts while keeping cricket matchups intact."""
+    clean = (text or "").strip()
+    if not clean or is_cricket_score_query(clean):
+        return clean
+    stripped = re.sub(
+        r"^(?:please\s+)?(?:search\s+(?:the\s+web\s+)?(?:for\s+)?|serch\s+(?:for\s+)?|look\s+up\s+|lookup\s+|google\s+(?:for\s+)?|find\s+(?:out\s+)?(?:about\s+)?|tell\s+me\s+(?:about\s+)?)",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    stripped = re.sub(r",?\s*(?:and\s+)?(?:give|show)\s+me\s+\d+\s+results?\.?$", "", stripped, flags=re.IGNORECASE).strip()
+    return stripped or clean
+
+
+def is_llm_refusal_or_no_live_data(text: str) -> bool:
+    """Detect boilerplate 'no live data' or ungrounded refusal phrases from an LLM."""
+    lower = (text or "").lower().strip()
+    if not lower:
+        return False
+    refusal_patterns = [
+        r"\bi(?:'m| am)\s+sorry\b.*\bcan(?:'t|not)\s+(?:assist|help|find|provide|access)\b",
+        r"\b(?:do\s+not|don't|cannot|can't)\s+have\s+(?:access\s+to\s+)?(?:live|real[\s-]*time|current|up-to-date)\b",
+        r"\bno\s+access\s+to\s+(?:live|real[\s-]*time|current)\b",
+        r"\b(?:cannot|can't|unable\s+to)\s+(?:access|fetch|provide|retrieve|check)\s+(?:live|real[\s-]*time|current)\b",
+        r"\bcheck\s+(?:a\s+)?(?:reliable|official)\s+(?:cricket|sports|news)\s+(?:website|app)\b",
+        r"\bknowledge\s+cutoff\b",
+    ]
+    return any(re.search(pat, lower) for pat in refusal_patterns)

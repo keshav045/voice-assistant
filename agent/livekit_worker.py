@@ -29,7 +29,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from dotenv import load_dotenv
-load_dotenv(override=True)
+load_dotenv(override=("pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ))
 
 import httpx
 from livekit import agents, rtc
@@ -48,14 +48,8 @@ from livekit.agents import (
     stt,
     tts,
 )
-from livekit.plugins import openai, silero
-from agent.local_voice import (
-    LocalEdgeTTS,
-    LocalPiperTTS,
-    LocalWhisperSTT,
-    _stt_model_size,
-    is_strict_local_mode,
-)
+from livekit.plugins import deepgram, openai, silero
+from agent.llm_config import resolve_deepgram_api_key, resolve_llm_config
 from agent.voice_telemetry import TurnTimer
 from agent.prompts import SYSTEM_PROMPT
 from agent.screening import screen_input, screen_output
@@ -85,9 +79,11 @@ logger = logging.getLogger("nexus.livekit_worker")
 class LiveKitSessionState:
     room: Optional[Any] = None
     user_id: str = "guest"
+    session_id: str = ""
     current_turn_tools: list[dict] = field(default_factory=list)
     last_user_transcript: str = ""
     launched_in_turn: set[str] = field(default_factory=set)
+    prefetched_spoken_reply: Optional[str] = None
 
 
 _LK_STATE: contextvars.ContextVar[Optional[LiveKitSessionState]] = contextvars.ContextVar("lk_session_state", default=None)
@@ -284,23 +280,31 @@ async def get_live_news(topic: str = "top", max_results: int = 4) -> str:
         return f"Error fetching live news: {e}"
 
 
+async def _execute_live_web_search(query: str, max_results: int = 5) -> dict:
+    """Execute live web_search, record it in turn tools, and broadcast UI updates if news/score related."""
+    state = _get_lk_state()
+    res = await asyncio.to_thread(search.web_search, query=query, max_results=max_results)
+    if not any(t.get("tool") == "web_search" and (t.get("args") or {}).get("query") == query for t in state.current_turn_tools):
+        state.current_turn_tools.append({"tool": "web_search", "args": {"query": query, "max_results": max_results}, "result": res})
+    clean_q = (query or "").strip().lower()
+    if search.is_cricket_score_query(query) or any(k in clean_q for k in ["news", "headline", "breaking", "score", "update"]):
+        await _broadcast_client_action("NEWS_UPDATE", {
+            "topic": query,
+            "news_items": res.get("results", []),
+            "spoken": res.get("spoken", ""),
+        })
+    return res
+
+
 @llm.function_tool
 async def web_search(query: str, max_results: int = 5) -> str:
     """Search Google News and DuckDuckGo for live news, real-time facts, cricket scores, and current events."""
-    state = _get_lk_state()
     clean_q = (query or "").strip().lower()
     greetings = {"hello", "hi", "hey", "let me take a look", "thank you", "thanks", "ok", "okay", "none", "alone", "who are you"}
     if not clean_q or clean_q in greetings:
         return "I am listening. What would you like to search for?"
     try:
-        res = await asyncio.to_thread(search.web_search, query=query, max_results=max_results)
-        state.current_turn_tools.append({"tool": "web_search", "args": {"query": query, "max_results": max_results}, "result": res})
-        if any(k in clean_q for k in ["news", "headline", "breaking", "score", "update"]):
-            await _broadcast_client_action("NEWS_UPDATE", {
-                "topic": query,
-                "news_items": res.get("results", []),
-                "spoken": res.get("spoken", ""),
-            })
+        res = await _execute_live_web_search(query=query, max_results=max_results)
         return res.get("spoken") or str(res)
     except Exception as e:
         return f"Error searching the web: {e}"
@@ -799,26 +803,78 @@ class EscalationSpecialistAgent(Agent):
 
 
 def _get_voice_instructions() -> str:
-    """Return lean voice-optimized instructions tuned for Ollama or full prompt for cloud LLMs."""
-    base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
-    if "11434" in base_url or not os.environ.get("OPENAI_API_KEY", "").strip().startswith("sk-"):
-        return (
-            "You are Nexus AI, a fast, natural voice assistant. "
-            "ALWAYS reply in English ONLY in 1 to 2 crisp spoken sentences. "
-            "NEVER use markdown, bullet lists, placeholder brackets like [Your Name], email draft templates, or raw JSON. "
-            "For simple greetings like 'hello', 'hi', or 'thanks', reply warmly in one short sentence WITHOUT calling any tool. "
-            "NEVER invent fake or placeholder email recipients like John Doe or recipient@example.com. "
-            "If the user wants to send an email without giving a real recipient address and message yet, simply ask who to send it to and what to say without calling send_email. "
-            "Only call tools when you have real user parameters: get_live_news for breaking/category news, "
-            "web_search for live facts or cricket scores, calculator for math, medical_search for medicines, "
-            "open_app for YouTube/apps, send_whatsapp_message for WhatsApp, send_email for email, "
-            "get_current_time for time, run_python_code for Python."
-        )
-    return SYSTEM_PROMPT
+    """Return voice-optimized instructions tuned for Nemotron 3 Ultra + tool orchestration."""
+    return (
+        "You are Nexus AI, a fast, natural voice assistant powered by Nemotron 3 Ultra and LangGraph. "
+        "ALWAYS reply in English ONLY in 1 to 2 crisp spoken sentences. "
+        "NEVER use markdown, bullet lists, placeholder brackets like [Your Name], email draft templates, or raw JSON. "
+        "For simple greetings like 'hello', 'hi', or 'thanks', reply warmly in one short sentence WITHOUT calling any tool. "
+        "NEVER invent fake or placeholder email recipients like John Doe or recipient@example.com. "
+        "If the user wants to send an email without giving a real recipient address and message yet, simply ask who to send it to and what to say without calling send_email. "
+        "Always call web_search for ANY user search request, live sports/cricket scores, weather, prices, stocks, or factual lookups, and call get_live_news for breaking news. "
+        "Use calculator for math, medical_search for medicines, open_app for YouTube/apps, send_whatsapp_message for WhatsApp, "
+        "send_email for email, get_current_time for time, and run_python_code for Python. "
+        "You DO have live internet search via web_search and get_live_news — NEVER say you do not have live data or cannot access real-time information."
+    )
+
+
+def _extract_latest_user_text(chat_ctx: llm.ChatContext) -> str:
+    """Extract the most recent user utterance from a LiveKit ChatContext."""
+    items = getattr(chat_ctx, "items", None) or []
+    for item in reversed(items):
+        if getattr(item, "role", "") == "user":
+            raw = (
+                getattr(item, "raw_text_content", None)
+                or getattr(item, "text_content", None)
+                or getattr(item, "content", "")
+            )
+            if isinstance(raw, (list, tuple)):
+                raw = " ".join(str(x) for x in raw)
+            txt = str(raw or "").strip()
+            if txt:
+                return txt
+    return ""
+
+
+async def _sync_tool_side_effects(exec_tools: list[dict], user_text: str) -> None:
+    """Sync executed LangGraph tools into LiveKit session state and broadcast UI actions."""
+    state = _get_lk_state()
+    for t in exec_tools or []:
+        t_name = t.get("tool", "")
+        t_args = t.get("args") or {}
+        t_res = t.get("result") if isinstance(t.get("result"), dict) else {}
+        if not any(existing.get("tool") == t_name and existing.get("args") == t_args for existing in state.current_turn_tools):
+            state.current_turn_tools.append({"tool": t_name, "args": t_args, "result": t_res})
+        if t_res.get("url"):
+            await _broadcast_client_action("OPEN_URL", {
+                "url": t_res["url"],
+                "target": t_res.get("target") or t_args.get("name") or "Browser",
+            })
+        elif t_name == "send_email" and t_res.get("success"):
+            await _broadcast_client_action("EMAIL_SENT", {
+                "to": t_res.get("to") or t_args.get("to", ""),
+                "subject": t_res.get("subject") or t_args.get("subject", ""),
+            })
+        elif t_name == "get_live_news":
+            await _broadcast_client_action("NEWS_UPDATE", {
+                "topic": t_res.get("topic", "top"),
+                "fetched_at": t_res.get("fetched_at", ""),
+                "news_items": t_res.get("news_items", []),
+                "spoken": t_res.get("spoken", ""),
+            })
+        elif t_name == "web_search" and (
+            search.is_cricket_score_query(user_text)
+            or any(k in (user_text or "").lower() for k in ["news", "headline", "breaking", "score", "update"])
+        ):
+            await _broadcast_client_action("NEWS_UPDATE", {
+                "topic": t_args.get("query", user_text),
+                "news_items": t_res.get("results", []),
+                "spoken": t_res.get("spoken", ""),
+            })
 
 
 class NexusVoiceAgent(Agent):
-    """Primary voice-first Nexus AI agent with full tool suite and specialist handoffs."""
+    """Primary voice-first Nexus AI agent with LangGraph orchestration and universal live search."""
 
     def __init__(self, chat_ctx: Optional[llm.ChatContext] = None):
         super().__init__(
@@ -826,6 +882,102 @@ class NexusVoiceAgent(Agent):
             tools=LIVEKIT_TOOLS,
             chat_ctx=chat_ctx,
         )
+
+    async def on_user_turn_completed(
+        self,
+        turn_ctx: llm.ChatContext,
+        new_message: llm.ChatMessage,
+    ) -> None:
+        """Deterministically prefetch universal web search so live queries always ground via search tool."""
+        await super().on_user_turn_completed(turn_ctx, new_message)
+        state = _get_lk_state()
+        state.prefetched_spoken_reply = None
+
+        raw = (
+            getattr(new_message, "raw_text_content", None)
+            or getattr(new_message, "text_content", None)
+            or getattr(new_message, "content", "")
+        )
+        if isinstance(raw, (list, tuple)):
+            raw = " ".join(str(x) for x in raw)
+        user_text = str(raw or "").strip()
+        if not user_text:
+            return
+
+        lower = user_text.lower()
+        # Do not intercept internal email/docs, explicit app launches, calculator, or time queries
+        if any(t.get("tool") == "open_app" for t in state.current_turn_tools):
+            return
+        if any(k in lower for k in ["email", "emails", "inbox", "my docs", "docs", "task", "meeting", "calendar", "schedule", "whatsapp"]):
+            return
+        if re.match(r"^(?:what time|time in|aaj ka time|calculate|remember|forget|run python)\b", lower):
+            return
+        if not search.is_web_search_query(user_text):
+            return
+        if any(t.get("tool") == "web_search" for t in state.current_turn_tools):
+            return
+
+        try:
+            search_q = search.extract_web_search_query(user_text) or user_text
+            res = await _execute_live_web_search(query=search_q, max_results=5)
+            spoken_res = clean_spoken_text((res.get("spoken") or "").strip())
+            if spoken_res:
+                state.prefetched_spoken_reply = spoken_res
+        except Exception as exc:
+            logger.warning(f"Voice pre-turn web search failed: {exc}")
+
+    async def llm_node(
+        self,
+        chat_ctx: llm.ChatContext,
+        tools: list[llm.Tool],
+        model_settings: Any,
+    ):
+        """Stream prefetched search or LangGraph orchestrated response, falling back to Agent.default.llm_node."""
+        state = _get_lk_state()
+        if state.prefetched_spoken_reply:
+            direct_reply = state.prefetched_spoken_reply
+            state.prefetched_spoken_reply = None
+            yield direct_reply
+            return
+
+        user_text = state.last_user_transcript or _extract_latest_user_text(chat_ctx)
+        use_lg_voice = _env_flag("USE_LANGGRAPH_VOICE", default=False)
+        llm_cfg = resolve_llm_config()
+        if use_lg_voice and llm_cfg.get("configured") and user_text:
+            try:
+                from agent.lc_agent import resume_langgraph_turn, run_langgraph_turn
+                from agent.persistence import get_checkpoint_state
+
+                room_name = state.session_id or (getattr(state.room, "name", "") if state.room else "")
+                lg_sess_id = f"lk-{room_name}" if room_name else f"lk-{state.user_id}"
+                chk = await asyncio.to_thread(get_checkpoint_state, lg_sess_id)
+                if chk.get("has_pending_interrupt"):
+                    lg_res = await asyncio.to_thread(
+                        resume_langgraph_turn,
+                        decision=user_text,
+                        session_id=lg_sess_id,
+                        user_id=state.user_id,
+                        client_handles_urls=True,
+                    )
+                else:
+                    lg_res = await asyncio.to_thread(
+                        run_langgraph_turn,
+                        message=user_text,
+                        session_id=lg_sess_id,
+                        user_id=state.user_id,
+                        client_handles_urls=True,
+                    )
+                if lg_res.get("status") != "error":
+                    await _sync_tool_side_effects(lg_res.get("tool_calls_executed", []), user_text)
+                    spoken_txt = clean_spoken_text((lg_res.get("spoken") or lg_res.get("reply") or "").strip())
+                    if spoken_txt:
+                        yield spoken_txt
+                        return
+            except Exception as lg_err:
+                logger.warning(f"LiveKit LangGraph turn fallback to default llm_node: {lg_err}")
+
+        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+            yield chunk
 
     @llm.function_tool
     async def handoff_to_news_anchor(self, topic: str = "top"):
@@ -868,69 +1020,70 @@ def _load_silero_vad() -> silero.VAD:
 
 
 def _build_resilient_engines(vad_detector: silero.VAD) -> tuple[Any, Any, Any]:
-    """Construct STT, LLM, and TTS pipelines with FallbackAdapter redundancy where secondary providers exist."""
-    local_base = os.environ.get("OPENAI_BASE_URL", "http://localhost:11434/v1").strip() or "http://localhost:11434/v1"
-    local_model = os.environ.get("OPENAI_MODEL", "qwen2.5:1.5b").strip() or "qwen2.5:1.5b"
+    """Construct Deepgram Flux STT, Nemotron/OpenAI LLM, and Deepgram Aura TTS with OpenAI fallback when configured."""
+    llm_cfg = resolve_llm_config()
+    deepgram_key = resolve_deepgram_api_key()
+    openai_api_key = llm_cfg.get("openai_api_key", "")
+
+    if not deepgram_key and not openai_api_key:
+        raise RuntimeError(
+            "DEEPGRAM_API_KEY (or an OpenAI API key sk-...) is required for LiveKit voice (STT + TTS)."
+        )
+
+    stt_model = os.environ.get("DEEPGRAM_STT_MODEL", "flux-general-en").strip() or "flux-general-en"
+    tts_model = os.environ.get("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en").strip() or "aura-2-andromeda-en"
+    openai_tts_voice = os.environ.get("OPENAI_TTS_VOICE", "alloy").strip() or "alloy"
+
+    if deepgram_key and openai_api_key:
+        dg_stt = deepgram.STTv2(
+            model=stt_model,
+            api_key=deepgram_key,
+            audio_chunk_duration_ms=80,
+            eot_threshold=0.7,
+            eot_timeout_ms=1500,
+        )
+        oai_stt = stt.StreamAdapter(stt=openai.STT(api_key=openai_api_key), vad=vad_detector)
+        stt_engine = stt.FallbackAdapter([dg_stt, oai_stt], vad=vad_detector)
+
+        dg_tts = deepgram.TTS(model=tts_model, api_key=deepgram_key)
+        oai_tts = openai.TTS(voice=openai_tts_voice, api_key=openai_api_key)
+        tts_engine = tts.FallbackAdapter([dg_tts, oai_tts])
+    elif deepgram_key:
+        stt_engine = deepgram.STTv2(
+            model=stt_model,
+            api_key=deepgram_key,
+            audio_chunk_duration_ms=80,
+            eot_threshold=0.7,
+            eot_timeout_ms=1500,
+        )
+        tts_engine = deepgram.TTS(model=tts_model, api_key=deepgram_key)
+    else:
+        stt_engine = stt.StreamAdapter(stt=openai.STT(api_key=openai_api_key), vad=vad_detector)
+        tts_engine = openai.TTS(voice=openai_tts_voice, api_key=openai_api_key)
+
+    llm_model = llm_cfg["model"]
+    llm_base = llm_cfg["base_url"]
+    llm_api_key = llm_cfg["api_key"] or "missing-api-key"
     fallback_model = os.environ.get("FALLBACK_LLM_MODEL", "").strip()
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip() or "ollama"
-    whisper_size = _stt_model_size()
-    strict_local = is_strict_local_mode()
-
-    local_stt = stt.StreamAdapter(stt=LocalWhisperSTT(model_size=whisper_size), vad=vad_detector)
-    local_piper = LocalPiperTTS()
-    if strict_local:
-        if local_piper.is_available:
-            local_tts_chunked = local_piper
-        else:
-            logger.warning("STRICT_LOCAL_MODE enabled and Piper model not found; using Edge-TTS disabled fallback.")
-            local_tts_chunked = local_piper
-    else:
-        local_edge = LocalEdgeTTS(voice="en-US-ChristopherNeural")
-        if local_piper.is_available:
-            local_tts_chunked = tts.FallbackAdapter(
-                [local_piper, local_edge],
-                max_retry_per_tts=1,
-                sample_rate=local_piper.sample_rate,
-            )
-        else:
-            local_tts_chunked = local_edge
-    local_tts_primary = tts.StreamAdapter(tts=local_tts_chunked)
-
-    if not strict_local and api_key.startswith("sk-"):
-        stt_engine = stt.FallbackAdapter([openai.STT(api_key=api_key), local_stt], vad=vad_detector)
-        tts_engine = tts.FallbackAdapter([
-            openai.TTS(voice=os.environ.get("OPENAI_TTS_VOICE", "alloy"), api_key=api_key),
-            local_tts_primary,
-        ])
-    else:
-        stt_engine = local_stt
-        tts_engine = local_tts_primary
-
-    def _build_ollama_extra_body(model_name: str) -> dict[str, Any]:
-        body: dict[str, Any] = {"options": {"num_ctx": 4096}, "keep_alive": "30m"}
-        if "qwen3" in model_name.lower():
-            body["think"] = False
-        return body
 
     llm_kwargs: dict[str, Any] = {
-        "model": local_model,
-        "base_url": local_base,
-        "api_key": api_key,
+        "model": llm_model,
+        "base_url": llm_base,
+        "api_key": llm_api_key,
         "temperature": 0.2,
-        "max_completion_tokens": 220,
+        "max_completion_tokens": 300,
     }
-    if "11434" in local_base:
-        llm_kwargs["extra_body"] = _build_ollama_extra_body(local_model)
-
+    if llm_cfg.get("provider") == "openrouter" and not _env_flag("NEMOTRON_REASONING", default=False):
+        llm_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+    if llm_cfg.get("default_headers"):
+        llm_kwargs["extra_headers"] = llm_cfg["default_headers"]
     primary_llm = openai.LLM(**llm_kwargs)
     llm_candidates = [primary_llm]
-    if fallback_model and fallback_model != local_model:
-        fb_kwargs = {**llm_kwargs, "model": fallback_model}
-        if "11434" in local_base:
-            fb_kwargs["extra_body"] = _build_ollama_extra_body(fallback_model)
-        llm_candidates.append(openai.LLM(**fb_kwargs))
-    elif api_key.startswith("sk-") and local_model != "gpt-4o-mini":
-        llm_candidates.append(openai.LLM(model="gpt-4o-mini", api_key=api_key))
+    if fallback_model and fallback_model != llm_model:
+        llm_candidates.append(openai.LLM(**{**llm_kwargs, "model": fallback_model}))
+    elif llm_cfg["provider"] != "openai" and openai_api_key:
+        fb_oai_model = os.environ.get("OPENAI_FALLBACK_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+        llm_candidates.append(openai.LLM(model=fb_oai_model, api_key=openai_api_key, temperature=0.2, max_completion_tokens=300))
 
     llm_engine = (
         llm.FallbackAdapter(llm_candidates, attempt_timeout=20.0, max_retry_per_llm=1)
@@ -977,13 +1130,16 @@ async def entrypoint(ctx: JobContext):
         return
     logger.info(f"Participant connected: {participant.identity} ({participant.name or 'User'})")
 
-    # Resolve bound user_id for OAuth credentials and tools
+    # Resolve bound user_id and session_id for OAuth credentials, tools, and history grouping
     user_id = "guest"
+    session_id = ctx.room.name
     if participant.metadata:
         try:
             meta = json.loads(participant.metadata)
             if meta.get("user_id"):
                 user_id = str(meta["user_id"])
+            if meta.get("session_id"):
+                session_id = str(meta["session_id"])
         except Exception:
             pass
     if user_id == "guest" and participant.identity:
@@ -993,18 +1149,20 @@ async def entrypoint(ctx: JobContext):
             user_id = participant.identity
 
     lk_state.user_id = user_id
-    logger.info(f"LiveKit session bound to user_id: {lk_state.user_id}")
+    lk_state.session_id = session_id
+    logger.info(f"LiveKit session bound to user_id={lk_state.user_id}, session_id={lk_state.session_id}")
 
     vad_detector = ctx.proc.userdata.get("vad") or _load_silero_vad()
     stt_engine, llm_engine, tts_engine = _build_resilient_engines(vad_detector)
     mcp_servers = _load_optional_mcp_servers()
 
+    default_td = "stt" if isinstance(stt_engine, deepgram.STTv2) else "vad"
     session_kwargs: dict[str, Any] = {
         "vad": vad_detector,
         "stt": stt_engine,
         "llm": llm_engine,
         "tts": tts_engine,
-        "turn_detection": "vad",
+        "turn_detection": os.environ.get("TURN_DETECTION", "").strip() or default_td,
         "preemptive_generation": False,
         "min_endpointing_delay": _env_float("MIN_ENDPOINTING_DELAY", 0.55),
         "max_endpointing_delay": _env_float("MAX_ENDPOINTING_DELAY", 1.5),
@@ -1119,11 +1277,10 @@ async def entrypoint(ctx: JobContext):
 
     @session.on("user_input_transcribed")
     def on_user_transcribed(ev):
-        if not getattr(ev, "is_final", False):
-            return
         transcript = (getattr(ev, "transcript", "") or "").strip()
-        if not transcript:
+        if not transcript or not getattr(ev, "is_final", False):
             return
+        logger.info(f"[VOICE USER]: {transcript}")
         lk_state.launched_in_turn.clear()
         in_res = screen_input(transcript, user_id=lk_state.user_id)
         lk_state.last_user_transcript = in_res.sanitized_text or transcript
@@ -1181,11 +1338,11 @@ async def entrypoint(ctx: JobContext):
                         tool_calls=t_list,
                     )
                 except Exception as db_err:
-                    logger.warning(f"Error saving LiveKit turn to SQLite: {db_err}")
+                    logger.warning(f"Error saving LiveKit turn to database: {db_err}")
 
             asyncio.create_task(_persist_lk_turn(
                 lk_state.user_id,
-                ctx.room.name,
+                lk_state.session_id or ctx.room.name,
                 lk_state.last_user_transcript or "(Voice query)",
                 spoken_text,
                 tools_to_send,
@@ -1215,7 +1372,7 @@ async def entrypoint(ctx: JobContext):
     await session.start(
         agent,
         room=ctx.room,
-        room_options=room_io.RoomOptions(close_on_disconnect=False),
+        room_options=room_io.RoomOptions(close_on_disconnect=True, delete_room_on_close=True),
     )
 
     if os.environ.get("REQUIRE_VOICE_CONSENT", "false").lower() in {"1", "true", "yes"}:
@@ -1225,7 +1382,7 @@ async def entrypoint(ctx: JobContext):
                 instructions="Politely acknowledge that session logging was declined and let the user know you can still assist them without saving logs."
             )
 
-    logger.info("AgentSession started with local VAD, FallbackAdapter, metrics, and handoffs")
+    logger.info("AgentSession started with Deepgram Flux/Aura, Nemotron 3 Ultra, LangGraph, and Silero VAD")
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -1235,55 +1392,24 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def prewarm_ollama() -> Optional[float]:
-    """Send a minimal generate ping so Ollama loads qwen2.5:1.5b with keep_alive prior to Turn 1."""
-    base = os.environ.get("OPENAI_BASE_URL", "http://localhost:11434/v1").strip()
-    if "11434" not in base:
-        return None
-    import urllib.request
-
-    model_name = os.environ.get("OPENAI_MODEL", "qwen2.5:1.5b").strip() or "qwen2.5:1.5b"
-    keep_alive = os.environ.get("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
-    try:
-        num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "4096").strip() or "4096")
-    except ValueError:
-        num_ctx = 4096
-
-    url = f"{base.rstrip('/').removesuffix('/v1')}/api/generate"
-    payload = json.dumps({
-        "model": model_name,
-        "prompt": "Hi",
-        "stream": False,
-        "keep_alive": keep_alive,
-        "options": {"num_ctx": num_ctx, "num_predict": 1},
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=30.0) as resp:
-        resp.read()
-    return round((time.perf_counter() - t0) * 1000.0, 1)
-
-
 def prewarm(proc: JobProcess):
-    """Prewarm the single configured local STT, TTS, and VAD models on CPU (plus optional env-gated warmups)."""
+    """Prewarm Silero VAD on process startup and log Deepgram / Nemotron readiness."""
     try:
         proc.userdata["vad"] = _load_silero_vad()
-        if not is_strict_local_mode():
-            import edge_tts
-            import edge_tts.communicate
-        from agent.local_voice import _get_piper_voice, _get_whisper_model, prewarm_stt_decode
-        whisper_size = _stt_model_size()
-        _get_whisper_model(whisper_size)
-        _get_piper_voice()
-        if _env_flag("PREWARM_STT_DECODE", default=False):
-            ms_stt = prewarm_stt_decode(whisper_size, duration_s=1.0)
-            logger.info(f"Prewarmed STT decode ({whisper_size}) in {ms_stt} ms.")
-        if _env_flag("PREWARM_OLLAMA", default=False):
-            ms_llm = prewarm_ollama()
-            logger.info(f"Prewarmed Ollama resident model in {ms_llm} ms.")
-        logger.info(f"Prewarmed Silero VAD, Piper TTS, and faster-whisper ({whisper_size}) successfully.")
+        llm_cfg = resolve_llm_config()
+        dg_ok = bool(resolve_deepgram_api_key())
+        logger.info(
+            "Prewarmed Silero VAD successfully (Deepgram configured=%s, LLM=%s/%s).",
+            dg_ok,
+            llm_cfg.get("provider"),
+            llm_cfg.get("model"),
+        )
     except Exception as e:
         logger.warning(f"LiveKit prewarm notice: {e}")
 
 
-server_options = WorkerOptions(entrypoint_fnc=entrypoint, prewarm_fnc=prewarm)
+server_options = WorkerOptions(
+    entrypoint_fnc=entrypoint,
+    prewarm_fnc=prewarm,
+    num_idle_processes=int(os.environ.get("LIVEKIT_IDLE_PROCESSES", "1")),
+)

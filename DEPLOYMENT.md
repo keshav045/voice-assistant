@@ -6,18 +6,17 @@ This document details the production deployment, containerization, environment c
 
 ## 1. System Architecture & Requirements
 
-The Nexus Voice Assistant is an asynchronous FastAPI service providing:
-- **Speech-to-Text & Text-to-Speech**: Browser Web Speech API & optional OpenAI Whisper/TTS with instant speech cancellation.
-- **Agentic Tool Execution**: Web search, safe mathematical computation, Python REPL, Windows/Browser app launcher (`open_app`), and WhatsApp automation (`send_whatsapp_message`).
-- **Data Persistence**: SQLite in Write-Ahead Logging (WAL) mode (`PRAGMA journal_mode=WAL;`, `PRAGMA foreign_keys=ON;`, `timeout=30.0`), persistent user sessions, and grouped conversation history.
+The Nexus Voice Assistant is an asynchronous FastAPI + LiveKit + LangGraph service backed by managed cloud services:
+- **Real-Time Communication**: LiveKit Cloud WebRTC audio & data channels.
+- **Speech-to-Text & Text-to-Speech**: Deepgram Flux (`flux-general-en`) streaming STT + Deepgram Aura (`aura-2-andromeda-en`) streaming TTS.
+- **LLM & Agent Orchestration**: NVIDIA Nemotron 3 Ultra (`nvidia/nemotron-3-ultra-550b-a55b:free` via OpenRouter or NVIDIA NIM) orchestrated with Python + LangGraph (`StateGraph`, tool calling, human-in-the-loop interrupts).
+- **Data Persistence & Fast Memory/Tasks**: External Cloud PostgreSQL (`DATABASE_URL`, plus `PostgresSaver` LangGraph checkpoints) + External Cloud Redis (`REDIS_URL` for hot session history, pending HITL confirmations, and cached tasks/memory facts).
 - **Web Interface**: Lightweight vanilla HTML5/ES6 client served statically by FastAPI.
 
 ### System Prerequisites
 - **Python**: 3.11+
 - **Docker**: 20.10+ (for containerized deployments)
-- **Docker Compose**: 2.0+ (optional, for local container orchestration)
-- **Memory**: Minimum 512 MB RAM (1 GB recommended)
-- **Disk**: 1 GB free space for database persistence and dependencies
+- **External Managed Services**: LiveKit Cloud, Deepgram API, OpenRouter or NVIDIA NIM API, PostgreSQL (`DATABASE_URL`), Redis (`REDIS_URL`)
 
 ---
 
@@ -31,19 +30,20 @@ cp .env.example .env
 
 ### Essential Environment Variables
 
-| Variable | Default | Description |
+| Variable | Default / Example | Description |
 |---|---|---|
-| `OPENAI_API_KEY` | *(required for cloud)* | OpenAI API key (`sk-...`), or `ollama` for 100% free local Ollama mode |
-| `OPENAI_BASE_URL` | *(empty)* | Set to `http://localhost:11434/v1` for local Ollama inference |
-| `OPENAI_MODEL` | `qwen2.5:1.5b` | Model identifier (`qwen2.5:1.5b` local, or `gpt-4o` cloud) |
-| `FALLBACK_LLM_MODEL` | `qwen3:1.7b` | Optional secondary LLM model for LiveKit `FallbackAdapter` |
-| `WHISPER_MODEL_SIZE` | `base.en` | Local `faster-whisper` speech recognition model (`tiny.en`, `base.en`) |
-| `PIPER_VOICE` | `en_US-lessac-medium` | Offline neural Piper ONNX voice stored under `models/piper/` |
-| `PIPER_MODEL_PATH` | *(empty)* | Optional explicit filesystem path to a `.onnx` Piper voice model |
-| `HOST` | `0.0.0.0` | Network binding interface |
-| `PORT` | `8000` | Port for the HTTP and WebSocket server |
-| `WORKERS` | `1` | Uvicorn worker count (keep at 1 for SQLite consistency or scale with distributed DB) |
-| `DB_PATH` | `/app/data/voice_assistant.db` | Absolute or relative path to SQLite database file |
+| `DEEPGRAM_API_KEY` | *(optional if OpenAI key set)* | Deepgram API key for Flux STT & Aura TTS |
+| `DEEPGRAM_STT_MODEL` | `flux-general-en` | Deepgram streaming STT model |
+| `DEEPGRAM_TTS_MODEL` | `aura-2-andromeda-en` | Deepgram streaming Aura TTS voice |
+| `OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `NVIDIA_API_KEY` | *(required)* | OpenAI API (`sk-...`), OpenRouter (`sk-or-...`), or NVIDIA NIM (`nvapi-...`) key |
+| `OPENAI_BASE_URL` | `https://openrouter.ai/api/v1` | `https://api.openai.com/v1` (OpenAI), `https://openrouter.ai/api/v1` (OpenRouter), or `https://integrate.api.nvidia.com/v1` (NIM) |
+| `OPENAI_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b:free` | `gpt-4o` (OpenAI) or Nemotron 3 Ultra (`nvidia/nemotron-3-ultra-550b-a55b:free` / `nvidia/nemotron-3-ultra-550b-a55b`) |
+| `USE_LANGGRAPH` | `true` | Enable LangGraph StateGraph orchestration on `/api/chat` and LiveKit voice |
+| `DATABASE_URL` | `postgresql://...` | External cloud PostgreSQL connection URI (Neon, Supabase, Render, etc.) |
+| `REDIS_URL` | `rediss://...` | External cloud Redis connection URI (Upstash, Redis Cloud, etc.) |
+| `LIVEKIT_URL` | `wss://...livekit.cloud` | LiveKit Cloud WebSocket URL |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | *(required)* | LiveKit project credentials |
+| `HOST` / `PORT` | `0.0.0.0` / `8000` | HTTP & WebSocket server bind settings |
 | `LOG_LEVEL` | `info` | Logging verbosity (`debug`, `info`, `warning`, `error`) |
 
 ---
@@ -99,19 +99,21 @@ Nexus is fully containerized and automatically adheres to dynamic cloud port bin
 2. Create a new **Web Service**.
 3. Select **Docker** as the Runtime environment.
 4. Set the following Environment Variables in the Render dashboard:
-   - `OPENAI_API_KEY`: `sk-...`
-   - `OPENAI_MODEL`: `gpt-4o`
-   - `DB_PATH`: `/app/data/voice_assistant.db`
-5. Under **Disks**, add a persistent disk mounted to `/app/data` (size: 1 GB).
-6. Set Health Check Path to: `/health`.
-7. Click **Create Web Service**.
+   - `DEEPGRAM_API_KEY`: your Deepgram API key
+   - `OPENAI_API_KEY`: your OpenRouter or NVIDIA NIM API key
+   - `OPENAI_BASE_URL`: `https://openrouter.ai/api/v1` (or `https://integrate.api.nvidia.com/v1`)
+   - `OPENAI_MODEL`: `nvidia/nemotron-3-ultra-550b-a55b:free` (or `nvidia/nemotron-3-ultra-550b-a55b`)
+   - `DATABASE_URL`: your external cloud PostgreSQL URI
+   - `REDIS_URL`: your external cloud Redis URI
+   - `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`: your LiveKit Cloud credentials
+5. Set Health Check Path to: `/health`.
+6. Click **Create Web Service**.
 
 #### 2. Deploy on Railway
 1. Install Railway CLI or connect via the [Railway Dashboard](https://railway.app).
-2. Click **New Project** → **Deploy from GitHub Repo**.
-3. Add a **Volume** mounted to `/app/data` to ensure SQLite history persists across redeploys.
-4. Set environment variable `OPENAI_API_KEY`.
-5. Railway automatically builds the included `Dockerfile` and exposes the service.
+2. Click **New Project** -> **Deploy from GitHub Repo**.
+3. Set the required environment variables (`DEEPGRAM_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `DATABASE_URL`, `REDIS_URL`, `LIVEKIT_*`).
+4. Railway automatically builds the included `Dockerfile` and exposes the service.
 
 #### 3. Deploy on Fly.io
 1. Install `flyctl` and log in:
@@ -122,25 +124,9 @@ Nexus is fully containerized and automatically adheres to dynamic cloud port bin
    ```bash
    fly launch --no-deploy
    ```
-3. Create a persistent volume for the SQLite database:
+3. Set secrets and deploy (state is stored in external cloud PostgreSQL + Redis):
    ```bash
-   fly volumes create nexus_data --size 1
-   ```
-4. Attach the volume in `fly.toml`:
-   ```toml
-   [mounts]
-     source = "nexus_data"
-     destination = "/app/data"
-
-   [http_service]
-     internal_port = 8000
-     force_https = true
-     auto_stop_machines = false
-     auto_start_machines = true
-   ```
-5. Set secret and deploy:
-   ```bash
-   fly secrets set OPENAI_API_KEY="your-key"
+   fly secrets set DEEPGRAM_API_KEY="your-deepgram-key" OPENAI_API_KEY="your-llm-key" DATABASE_URL="postgresql://..." REDIS_URL="rediss://..."
    fly deploy
    ```
 
@@ -151,42 +137,37 @@ gcloud run deploy nexus-assistant \
   --platform managed \
   --region us-central1 \
   --allow-unauthenticated \
-  --set-env-vars OPENAI_API_KEY="your-key"
+  --set-env-vars DEEPGRAM_API_KEY="your-key",OPENAI_API_KEY="your-llm-key",OPENAI_BASE_URL="https://openrouter.ai/api/v1",OPENAI_MODEL="nvidia/nemotron-3-ultra-550b-a55b:free",DATABASE_URL="postgresql://...",REDIS_URL="rediss://..."
 ```
 
 ---
 
-### Option D: Vercel Serverless Deployment (1-Click & Zero-Maintenance)
+### Option D: Vercel Serverless Deployment
 
-Nexus AI includes out-of-the-box configuration for Vercel Serverless deployment using `@vercel/python`, `api/index.py`, and `vercel.json`.
+Nexus AI includes configuration for Vercel Serverless deployment using `@vercel/python`, `api/index.py`, and `vercel.json`.
 
 #### 1. Push Your Code to GitHub
-Ensure your repository is pushed to GitHub:
 ```bash
 git push -u origin main
 ```
 
 #### 2. Import into Vercel
 1. Navigate to your [Vercel Dashboard](https://vercel.com/dashboard) and click **"Add New..." > "Project"**.
-2. Select your repository: **`keshav045/voice-assistant`**.
-3. Under **Framework Preset**, select **"Other"** (or leave as default).
-4. Root Directory: `./` (leave default).
+2. Select your repository.
+3. Root Directory: `./` (leave default).
 
 #### 3. Add Environment Variables
 In the Vercel Project Settings, expand **Environment Variables** and add:
-- `OPENAI_API_KEY`: Your OpenAI API key (`sk-...`)
-- `OPENAI_MODEL`: `gpt-4o`
-- `SENDER_EMAIL`: *(Optional)* Your Gmail address for sending emails
-- `SENDER_APP_PASSWORD`: *(Optional)* 16-character Gmail App Password
-- `GOOGLE_CLIENT_ID`: *(Optional)* For Google OAuth 2.0 Connect Gmail feature
-- `GOOGLE_CLIENT_SECRET`: *(Optional)* For Google OAuth 2.0 Connect Gmail feature
+- `DEEPGRAM_API_KEY`: Your Deepgram API key
+- `OPENAI_API_KEY`: Your OpenRouter or NVIDIA NIM API key
+- `OPENAI_BASE_URL`: `https://openrouter.ai/api/v1` (or `https://integrate.api.nvidia.com/v1`)
+- `OPENAI_MODEL`: `nvidia/nemotron-3-ultra-550b-a55b:free` (or `nvidia/nemotron-3-ultra-550b-a55b`)
+- `DATABASE_URL`: Cloud PostgreSQL URI
+- `REDIS_URL`: Cloud Redis URI
+- `SENDER_EMAIL` / `SENDER_APP_PASSWORD` / `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`: *(Optional)* Gmail integration
 
 #### 4. Deploy
-Click **"Deploy"**.
-Vercel will:
-- Install dependencies from `requirements.txt`.
-- Bundle FastAPI, static web dashboard, and serverless SQLite.
-- Provide a global SSL HTTPS URL (e.g., `https://voice-assistant-keshav.vercel.app`).
+Click **"Deploy"** to build the FastAPI service backed by external PostgreSQL and Redis.
 
 ---
 
@@ -273,18 +254,24 @@ sudo certbot --nginx -d yourdomain.com
 
 The application includes two dedicated monitoring endpoints:
 - `GET /health`: Used by load balancers, container orchestrators (Docker, Kubernetes), and uptime monitors.
-- `GET /api/health`: Provides diagnostic status on database responsiveness and model availability.
+- `GET /api/health`: Provides diagnostic status on PostgreSQL connectivity, Redis memory/session store health, Deepgram configuration, and Nemotron 3 Ultra readiness.
 
 Example payload:
 ```json
 {
   "status": "healthy",
   "database": "ok",
-  "model": "gpt-4o",
+  "database_backend": "postgresql",
+  "redis": {"connected": true, "backend": "redis"},
+  "llm_provider": "openrouter",
+  "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
   "llm_ready": true,
-  "service": "Nexus Personal Voice Assistant",
-  "version": "1.0.0",
-  "timestamp": "2026-11-02T18:47:47.294019+00:00"
+  "deepgram_ready": true,
+  "stt_model": "flux-general-en",
+  "tts_model": "aura-2-andromeda-en",
+  "orchestrator": "langgraph",
+  "service": "AI Assistant",
+  "version": "1.0.0"
 }
 ```
 
@@ -293,8 +280,8 @@ Example payload:
 ## 5. Security & Maintenance Checklist
 
 - [x] **Non-Root Container**: Container runs under dedicated user `appuser` (UID 1000).
-- [x] **Database Concurrency**: SQLite configured with Write-Ahead Logging (`WAL`), `foreign_keys=ON`, and `timeout=30.0` to eliminate database locking under concurrent traffic.
-- [x] **Credential Protection**: Passwords hashed using salted SHA-256 (`db/models.py`). Session tokens are cryptographically random 256-bit hexadecimal strings.
+- [x] **Database & Memory Store**: External cloud PostgreSQL (`psycopg_pool.ConnectionPool` + `PostgresSaver`) paired with Redis (`REDIS_URL`) for fast session state, task/memory caching, and HITL confirmations.
+- [x] **Credential Protection**: Passwords hashed using PBKDF2-HMAC-SHA256 (`db/models.py`). Session tokens are cryptographically random 256-bit hexadecimal strings.
 - [x] **Dynamic Port Binding**: Application responds dynamically to `$PORT` passed by cloud container providers.
 - [x] **Graceful Fallbacks**: Web-based launcher and clipboard messaging fallback gracefully when desktop applications or GUI displays are unavailable.
 

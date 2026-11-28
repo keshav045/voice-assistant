@@ -222,13 +222,21 @@ def evaluate_application() -> Dict[str, Any]:
             sc_data = yaml.safe_load(f)
             scenarios_loaded = len(sc_data.get("scenarios", []))
 
-    # 2. SQLite WAL mode integrity check
-    wal_active = False
+    # 2. Database & Redis readiness check
+    from db.models import is_postgres_active
+    from agent.redis_store import redis_health_check
+
+    db_ok = False
     with get_db_connection() as conn:
-        cur = conn.execute("PRAGMA journal_mode;")
-        row = cur.fetchone()
-        if row and row[0].lower() in ["wal", "memory"]:
-            wal_active = True
+        if is_postgres_active():
+            conn.execute("SELECT 1;").fetchone()
+            db_ok = True
+        else:
+            cur = conn.execute("PRAGMA journal_mode;")
+            row = cur.fetchone()
+            if row and str(row[0]).lower() in ["wal", "memory"]:
+                db_ok = True
+    redis_ok = bool(redis_health_check().get("connected"))
 
     # 3. LiveKit Configuration Readiness
     lk_url = os.environ.get("LIVEKIT_URL", "").strip()
@@ -243,10 +251,11 @@ def evaluate_application() -> Dict[str, Any]:
 
     return {
         "scenarios_defined": scenarios_loaded,
-        "sqlite_wal_mode": wal_active,
+        "database_ready": db_ok,
+        "redis_ready": redis_ok,
         "livekit_webrtc_configured": livekit_configured,
         "google_oauth_configured": google_configured,
-        "passed": scenarios_loaded >= 10 and wal_active and livekit_configured and google_configured,
+        "passed": scenarios_loaded >= 10 and db_ok and redis_ok and livekit_configured and google_configured,
     }
 
 
