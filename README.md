@@ -1,70 +1,59 @@
 # Nexus AI — Personal Voice Assistant & Autonomous Real-Time Agent
 
-An intelligent, voice-first AI assistant that does not just talk, but actually takes action on your computer.
+An intelligent, voice-first AI assistant that converses naturally in real time and executes real-world actions across your browser, email, calendar, tasks, code sandbox, and web search.
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg)](https://fastapi.tiangolo.com)
 [![LangGraph](https://img.shields.io/badge/LangGraph-Autonomous_Agent-blueviolet.svg)](https://langchain-ai.github.io/langgraph/)
 [![LiveKit WebRTC](https://img.shields.io/badge/LiveKit-WebRTC_Voice-00D2B4.svg)](https://livekit.io/)
-[![Unit Tests](https://img.shields.io/badge/Pytest-120%20Passed-brightgreen.svg)]()
-[![Evaluations](https://img.shields.io/badge/Evaluations-35%2F35%20Passed-brightgreen.svg)]()
-[![Golden Tests](https://img.shields.io/badge/Golden%20Tests-78%2F79%20Passed-brightgreen.svg)]()
+[![Deepgram Flux & Aura](https://img.shields.io/badge/Deepgram-Flux_STT_%2B_Aura_TTS-13EF93.svg)](https://deepgram.com/)
+[![PostgreSQL & Redis](https://img.shields.io/badge/Storage-PostgreSQL_%2B_Redis-336791.svg)](https://www.postgresql.org/)
+[![Unit Tests](https://img.shields.io/badge/Pytest-141%20Passed-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
 
-## The Motivation: Why I Built Nexus AI
+## Architecture Overview
 
-Most voice assistant projects on the internet fall into one of two categories:
-
-1. Basic ChatGPT wrappers that turn text into audio, waiting several seconds for a full paragraph to generate before speaking a single word. They cannot open a program, check a live sports score, or send a real email.
-2. Rigid command-parser desktop scripts that only recognize exact syntax like "open calculator" and break the moment you rephrase the sentence or speak naturally.
-
-I wanted something closer to a dependable personal co-pilot: an assistant you can talk to naturally while working at your desk. It needs to hold a conversation, reason through code, summarize live news, and answer complex questions. More importantly, it needs to perform real-world actions on your computer: sending emails via your authenticated Gmail address, searching clinical medicine databases, opening desktop programs and browser tabs, finding free calendar slots, and managing to-do items.
-
-Nexus AI was built to solve this problem with low latency, robust error handling, guardrail safety screening, deep local and cloud tracing, and clean software architecture.
-
----
-
-## Architectural Overview
-
-Nexus AI operates on a hybrid architecture supporting both cloud-based inference (OpenAI GPT-4o, Whisper, and TTS-1) and 100% offline local inference (Ollama with Qwen 2.5 / Qwen 3 fallback, local faster-whisper `base.en`, offline neural Piper ONNX TTS, and Edge-TTS fallback).
+Nexus AI combines a **FastAPI** gateway, **LangGraph** autonomous tool orchestration with human-in-the-loop (HITL) interrupts, a **LiveKit WebRTC + Deepgram Flux/Aura** streaming voice pipeline, **Nemotron 3 Ultra / OpenAI** reasoning, and **Cloud PostgreSQL + Redis** persistence.
 
 ```mermaid
 flowchart TD
-    User([User Voice / Text]) <-->|Full-Duplex WebRTC / REST| WebUI[Executive Web Dashboard]
-    
-    subgraph VoiceEngine["Real-Time LiveKit WebRTC Voice Pipeline"]
-        WebUI -->|1. Room Token Request| TokenEndpoint[GET /api/livekit/token]
+    User([User Voice / Text]) <-->|Full-Duplex WebRTC / REST / SSE| WebUI[Executive Web Dashboard]
+
+    subgraph VoiceEngine["Real-Time LiveKit + Deepgram Voice Pipeline"]
+        WebUI -->|1. Unique Room Token| TokenEndpoint[GET /api/livekit/token]
         WebUI <-->|2. Bidirectional Audio| LiveKitCloud[LiveKit Cloud SFU]
-        LiveKitCloud <-->|3. Low-Latency Stream| LiveKitWorker[agent/livekit_worker.py]
-        LiveKitWorker --> VAD[Silero Neural VAD]
-        VAD --> STT[STT: OpenAI Whisper or Local base.en]
-        STT --> AgentLoop[Autonomous Agent & Safety Guardrails]
-        AgentLoop --> TTS[TTS: OpenAI Alloy or Offline Piper ONNX / Edge-TTS]
+        LiveKitCloud <-->|3. Audio Stream| LiveKitWorker[agent/livekit_worker.py]
+        LiveKitWorker --> VAD[Silero VAD + Deepgram Flux EOT]
+        VAD --> STT["STT: Deepgram Flux (flux-general-en) / OpenAI Whisper Fallback"]
+        STT --> AgentLoop[Autonomous Agent & Bidirectional Screening]
+        AgentLoop --> TTS["TTS: Deepgram Aura (aura-2-andromeda-en) / OpenAI TTS-1 Fallback"]
     end
 
-    subgraph CoreBackend["FastAPI Gateway & Session Manager"]
-        WebUI -->|HTTP /api/chat| FastAPIServer[agent/main.py]
+    subgraph CoreBackend["FastAPI Gateway & Agent Orchestration"]
+        WebUI -->|HTTP /api/chat & /api/chat/confirm| FastAPIServer[agent/main.py]
         FastAPIServer --> ScreeningEngine[Bidirectional Screening & Guardrails]
-        ScreeningEngine --> LangGraphAgent[LangGraph StateGraph Engine]
-        LangGraphAgent --> TracingEngine[Local SQLite & LangSmith Tracer]
+        ScreeningEngine --> LangGraphAgent[LangGraph StateGraph + interrupt HITL]
+        LangGraphAgent --> LLMProvider["LLM: Nemotron 3 Ultra (OpenRouter/NIM) / OpenAI API"]
+        LangGraphAgent --> TracingEngine[Async PostgreSQL Spans & LangSmith Tracer]
         FastAPIServer --> OAuth[Google OAuth 2.0 Handler]
     end
 
-    subgraph ToolSuite["Integrated Autonomous Tool Matrix (18 Tools)"]
-        LangGraphAgent --> T1[Clinical Medicine: Curated DB + OpenFDA]
-        LangGraphAgent --> T2[Email Engine: Google OAuth REST + SMTP + Bulk CSV]
-        LangGraphAgent --> T3[App Launcher: Windows OS startfile + Browser]
-        LangGraphAgent --> T4[Web Search: Live News RSS + DuckDuckGo]
-        LangGraphAgent --> T5[Math & Code: AST Calculator + Isolated Python REPL]
-        LangGraphAgent --> T6[Calendar & Tasks: Slot Detection + Daily To-Dos]
-        LangGraphAgent --> T7[Memory & RAG: Semantic Fact Store + Document Search]
+    subgraph ToolSuite["Integrated Autonomous Tool Matrix"]
+        LangGraphAgent --> T1[Universal Web Search & Live News + Memory Recall Guard]
+        LangGraphAgent --> T2[Clinical Medicine: Curated Pharmacology DB + OpenFDA]
+        LangGraphAgent --> T3[Email Engine: Gmail OAuth REST + SMTP + Bulk CSV]
+        LangGraphAgent --> T4[App Launcher & WhatsApp Web Automation]
+        LangGraphAgent --> T5[Math & Code: AST Calculator + Isolated Python Sandbox]
+        LangGraphAgent --> T6[Calendar & Tasks: Slot Finder + Persistent To-Dos]
+        LangGraphAgent --> T7[Memory & RAG: Long-Term Facts + Document Vector Store]
     end
 
-    subgraph PersistenceLayer["Multi-Store Persistence (WAL Mode)"]
-        LangGraphAgent <--> Checkpoints[(checkpoints.sqlite - LangGraph Threads)]
-        FastAPIServer <--> MainDB[(nexus.db - Users, History, Tasks, Traces)]
+    subgraph PersistenceLayer["Cloud Persistence Layer"]
+        LangGraphAgent <--> Checkpoints[(PostgreSQL Checkpoints - Hybrid InMemory + PostgresSaver)]
+        FastAPIServer <--> Postgres[(External PostgreSQL - DATABASE_URL)]
+        FastAPIServer <--> Redis[(External Redis - REDIS_URL)]
     end
 ```
 
@@ -72,181 +61,135 @@ flowchart TD
 
 ## Key Capabilities & Features
 
-### 1. Hands-Free Conversational Voice with LiveKit WebRTC
-- Built on LiveKit Agents with local Silero Voice Activity Detection (VAD).
-- Speech detection triggers within 50 milliseconds of speaking, with an automatic silence cutoff of 400 milliseconds.
-- True WebRTC packet-level barge-in: the instant you start speaking, the assistant cuts off its audio playback immediately without waiting for a buffer to clear.
-- Bidirectional data channel synchronization: as you speak, your spoken transcript and the assistant's voice answers appear as styled chat bubbles in the web interface in real time.
+### 1. Real-Time WebRTC Voice with LiveKit & Deepgram Flux/Aura
+- Built on **LiveKit Agents** (`agent/livekit_worker.py`) with unique per-connection room naming and `close_on_disconnect=True` / `delete_room_on_close=True` for reliable reconnects.
+- **Streaming STT**: Uses Deepgram Flux (`deepgram.STTv2`, default `flux-general-en`) with native end-of-turn (`TURN_DETECTION=stt`) and Silero Neural VAD. Automatically pairs with OpenAI Whisper via `stt.FallbackAdapter` when an `sk-...` OpenAI key is also configured.
+- **Streaming TTS**: Uses Deepgram Aura (`deepgram.TTS`, default `aura-2-andromeda-en`), with automatic `tts.FallbackAdapter` fallback to OpenAI `tts-1` when configured.
+- **Turn Telemetry & AEC Guard**: Tracks per-turn EOU/STT/LLM-TTFT/TTS-TTFB latencies (`agent/voice_telemetry.py`), streams real-time metrics and transcripts over LiveKit data channels and `/api/updates/stream` (SSE), and protects against speaker echo with configurable `AEC_WARMUP_DURATION`.
 
-### 2. Unified User Accounts & 1-Click Google Sign-In
-- Combines user profile management and Google OAuth into a single system.
-- Users can sign up with a traditional username and password or click "Continue with Google".
-- When Google is connected, the user is automatically logged into the application, their profile name and email are displayed in the sidebar, and all email features are unlocked.
-- Session tokens are stored securely in SQLite with salted password hashing.
+### 2. Unified Multi-Provider LLM Config (`agent/llm_config.py`)
+- Single configuration resolver supporting:
+  - **OpenRouter** (`https://openrouter.ai/api/v1`, default `nvidia/nemotron-3-ultra-550b-a55b:free` with OpenRouter `reasoning: {"enabled": false}` by default for fast responses; opt in with `NEMOTRON_REASONING=true`).
+  - **NVIDIA NIM** (`https://integrate.api.nvidia.com/v1`, `nvidia/nemotron-3-ultra-550b-a55b`).
+  - **OpenAI API** (`https://api.openai.com/v1`, `gpt-4o`, `gpt-4o-mini` fallback).
+- When running OpenRouter or NVIDIA NIM alongside an OpenAI key (`sk-...`), `OPENAI_FALLBACK_MODEL` provides automatic API failover without altering primary model routing.
 
-### 3. Autonomous Email Delivery (OAuth REST API + SMTP Fallback)
-- Natural language email dispatch: "Send an email to john@example.com about tomorrow's 3 PM project review".
-- Nexus composes a professional subject line and body, validates recipient formatting, and sends the message.
-- Direct Google OAuth delivery: Sends via official Gmail API endpoints (`https://gmail.googleapis.com/gmail/v1/users/me/messages/send`) without requiring manual SMTP credentials.
-- SMTP fallback: Supports standard Gmail SMTP (ports 587/465) with 16-character Google App Passwords.
-- Bulk mailing: Send updates to multiple comma-separated addresses or a `contacts.csv` file automatically.
-- Phonetic address normalization: Automatically cleans spoken emails like "keshav zero four five at the rate gmail dot com" into "keshav045@gmail.com".
+### 3. Universal Web Search & Personal Memory Recall Guard (`agent/tools/search.py`)
+- Automatically searches the web (`DuckDuckGo`, `Brave` backend, and Google News RSS) for live news, live sports scores, real-time facts, current events, and general knowledge fallback when the LLM lacks live data (`is_llm_refusal_or_no_live_data`).
+- **Conversational Memory Guard** (`is_personal_or_conversational_query`): Questions referencing your own identity or earlier turns (such as `"What is my name?"`, `"What did I just say?"`, or `"Remind me what I told you"`) never trigger external web search and answer directly from conversation memory.
+- Renders structured live search and news cards in the web dashboard (`web/app.js`).
 
-### 4. Clinical Medicine & Pharmacology Search Engine
-- Multi-tier clinical pharmacology lookups across voice and text.
-- Curated offline pharmacology database for common medicines: Paracetamol, Dolo 650, Ibuprofen, Combiflam, Metformin, Amoxicillin, Azithromycin, Omeprazole, Pantoprazole, Cetirizine, Aspirin, Atorvastatin, Losartan, and Montelukast.
-- OpenFDA Drug Label API fallback for comprehensive FDA indications, dosage guidelines, adverse reactions, and contraindications.
-- DuckDuckGo medical search fallback for newly approved pharmaceuticals.
-- Responsible medical disclaimers attached to all clinical responses.
+### 4. Cloud PostgreSQL & Redis Persistence (`db/models.py`, `agent/redis_store.py`, `agent/persistence.py`)
+- **PostgreSQL (`DATABASE_URL`)**: Stores users, bearer auth tokens, Google OAuth credentials, chat history, email profiles, tasks, reminders, calendar events, memory facts, RAG document chunks/vectors (`pgvector` / JSON fallback), execution traces, and audit logs across 23 schema tables (`db/schema.sql`).
+- **Hybrid Checkpointer (`_FastHybridPostgresSaver`)**: Serves LangGraph checkpoint reads and writes directly from RAM (`InMemorySaver`) while flushing asynchronously to durable PostgreSQL (`PostgresSaver`) on a background worker thread, using Redis (`nexus:pg_threads`) to avoid unnecessary cold lookups.
+- **Redis (`REDIS_URL`)**: Caches session turn buffers (`agent/session.py`), pending HITL confirmations (`nexus:confirm:{session_id}`), and task summaries with configurable TTLs.
+- **Isolated Testing**: During `pytest` runs, `tests/conftest.py` isolates all tests to temporary SQLite databases and in-memory `FakeRedis` with zero cloud mutation.
 
-### 5. Windows Desktop & Web Application Launcher
-- Opens desktop programs and web applications hands-free: YouTube, WhatsApp Web, Spotify, LinkedIn, GitHub, Gmail, Calculator, Notepad, and File Explorer.
-- On Windows, uses operating system level shell execution (`os.startfile`) so that browser pop-up blockers cannot block the newly opened tabs.
-- Extracts queries automatically: saying "Open YouTube and play lo-fi hip hop" opens YouTube directly to the search results.
+### 5. Unified User Accounts & 1-Click Google OAuth Email
+- Supports username/password authentication (PBKDF2 salted hashing + bearer tokens) alongside **Continue with Google** (`GET /api/auth/google/url`, `/api/auth/google/callback`).
+- Authenticated Gmail delivery uses the official Gmail REST API (`https://gmail.googleapis.com/gmail/v1/users/me/messages/send`) with automatic Gmail SMTP fallback (`SENDER_EMAIL`, `SENDER_APP_PASSWORD`), bulk CSV mailing, and phonetic email cleanup (`agent/tools/email.py`).
 
-### 6. WhatsApp Messaging Automation
-- Say "Message Alex on WhatsApp saying I will be 15 minutes late".
-- Formats pre-filled WhatsApp URLs and triggers chat windows without freezing the main application interface.
+### 6. LangGraph Autonomous Agent & Human-in-the-Loop Interrupts (`agent/lc_agent.py`, `agent/lc_tools.py`)
+- Uses `StateGraph(AgentState)` with compiled `ToolNode` execution across Nexus tools (`search`, `calculator`, `medical_search`, `run_python_code`, `get_current_time`, `open_app`, `send_whatsapp_message`, `send_email`, `search_emails`, `summarize_email`, `draft_reply`, `add_task`, `list_tasks`, `complete_task`, `delete_task`, `list_events`, `find_free_slot`, `create_event`, `remember`, `forget`, `search_my_docs`).
+- Irreversible side-effect actions (`send_email`, `delete_task`, `create_event`) gate on `interrupt()` before executing any mutation and resume cleanly through `POST /api/chat/confirm` or conversational `"yes"` / `"no"` turns.
 
-### 7. AST-Safe Calculator & Isolated Python Code Sandbox
-- Math calculations are evaluated using Abstract Syntax Tree (AST) parsing with no insecure `eval()` calls.
-- Supports arithmetic, percentages, square roots, powers, and multi-step financial expressions.
-- Includes an isolated Python REPL with timeout validation and AST security inspection to prevent unauthorized operating system execution or infinite loops.
+### 7. Bidirectional Screening & Observability (`agent/screening.py`, `agent/tracing.py`)
+- **Input Screening**: Blocks prompt injection / jailbreak attempts, refuses toxic or out-of-scope physical commands, and masks accidental API keys or payment card strings before model calls.
+- **Output Screening**: Enforces clean spoken text (`clean_spoken_text`) without markdown leakage, appends clinical disclaimers on medical replies, and redacts leaked credentials.
+- **Async Tracing**: Logs span trees and latency metrics asynchronously into `execution_traces` in PostgreSQL via a background writer thread (avoiding chat turn stalls), with optional **LangSmith** Cloud integration (`LANGCHAIN_TRACING_V2` / `LANGSMITH_API_KEY`).
 
-### 8. Calendar Scheduling & Task Management
-- Find free slots: "Find a 30-minute free slot tomorrow afternoon".
-- Calendar events and task lists are stored and queried directly in SQLite.
-- Irreversible write operations (like creating calendar meetings or deleting tasks) include verification safety checks.
-
-### 9. Semantic Long-Term Memory & Local Document RAG
-- Remembers user facts across sessions: "Remember that my preferred meeting time is 10 AM".
-- Recalls stored preferences on demand: "What is my preferred meeting time?".
-- Ingests and vectorizes local document notes with top-k cosine similarity search.
-
-### 10. LangGraph Autonomous Agent & Human-in-the-Loop Interrupts
-- Built around a LangGraph `StateGraph(AgentState)` tool loop with compiled `ToolNode` dispatching.
-- Human-in-the-loop safety gating: Irreversible actions (`send_email`, `delete_task`, `create_event`) halt at an `interrupt()` statement placed as the very first line of each tool before any side-effect can execute.
-- Checkpointed state persistence: When paused for approval, conversation state is checkpointed in SQLite by thread ID (`session_id`).
-- Resumption flow: Resumed via `/api/chat/confirm` with user confirmation (`yes` or `no`). If approved, the action runs exactly once; if declined, it safely cancels without side effects.
-- Multi-tool turn execution: Supports turns combining safe read-only operations with gated irreversible actions in a single flow.
-
-### 11. Bidirectional Screening & Guardrails Engine (`agent/screening.py`)
-- **Input Screening**:
-  - Prompt injection defense: Blocks attempts to override system prompts, escape jailbreaks (`DAN`), or disregard prior instructions.
-  - Harmful intent refusal: Catches toxic, dangerous, or illegal requests and returns safe, non-punitive refusals.
-  - Out-of-scope physical boundary gating: Refuses requests attempting to manipulate physical world appliances, vehicles, or unverified wire transfers.
-  - Credential and PII masking: Automatically detects and redacts raw API keys (`sk-...`), bearer tokens, and credit card numbers before forwarding queries to the LLM.
-- **Output Screening**:
-  - Zero-markdown voice sanitization: Strips markdown headers, bullet symbols, bold asterisks, inline code ticks, and raw URLs before feeding text to TTS engines.
-  - Medical consultation disclaimer enforcement: Automatically verifies that any medical pharmacology reply includes a reminder to consult a licensed physician.
-  - Secret redaction: Intercepts accidental key leaks in model completions.
-
-### 12. Tracing & Observability (`agent/tracing.py`)
-- **100% Offline Local Tracing**:
-  - Automatically records full execution waterfalls, LLM calls, tool spans, latencies, and token metrics into SQLite (`execution_traces` table).
-  - Works entirely offline without requiring paid API keys, credit cards, or external network egress.
-  - Context manager `trace_span` enables custom span tracking for granular profiling.
-- **LangSmith Cloud Tracing**:
-  - Seamlessly integrates with LangSmith Cloud via `LangChainTracer` when `LANGCHAIN_TRACING_V2=true` and `LANGSMITH_API_KEY` are provided in `.env`.
-- **Trace Management API**:
-  - `GET /api/traces`: Lists recent execution waterfall spans with latency and status filters.
-  - `GET /api/traces/{trace_id}`: Retrieves comprehensive input, output, and metadata trees for a run.
-  - `DELETE /api/traces`: Wipes stored traces for clean evaluation benchmarking.
-
-### 13. State Persistence & Checkpointing (`agent/persistence.py`)
-- **WAL-Mode SQLite Checkpointer**:
-  - Employs `SqliteSaver` pointing to `db/checkpoints.sqlite` configured with Write-Ahead Logging (`PRAGMA journal_mode=WAL`) and `PRAGMA synchronous=NORMAL`.
-  - Guarantees crash resilience and process reload recovery for interrupted agent runs.
-- **Thread Inspection & Health Probing**:
-  - `GET /api/checkpoints`: Lists stored thread IDs and latest checkpoint IDs.
-  - `GET /api/checkpoints/{session_id}`: Inspects thread state, message count, and pending approval interrupts.
-  - `GET /api/persistence/health`: Checks SQLite connection, WAL journal mode status, and table record counts.
-  - `export_session_bundle`: Exports a consolidated snapshot containing chat turns, traces, and checkpoint state for auditing.
+### 8. Autonomous Tool Suite
+- **Clinical Medicine (`agent/tools/medical.py`)**: Curated pharmacology lookups + OpenFDA Drug Label API + medical search fallback with pediatric dosage safeguards and medical disclaimers.
+- **Desktop & Web Launcher (`agent/tools/launcher.py`)**: Opens native Windows programs and websites (`YouTube`, `WhatsApp`, `LinkedIn`, `Spotify`, `GitHub`, `Gmail`) with automatic search query extraction.
+- **WhatsApp Automation (`agent/tools/whatsapp.py`)**: Generates pre-filled WhatsApp Web URLs and triggers chat launches without blocking the server.
+- **AST-Safe Calculator & Isolated Python REPL (`agent/tools/calc.py`, `agent/tools/coding.py`)**: Evaluates arithmetic, percentages, discounts, and powers via AST parsing without `eval()`, and executes Python snippets inside a timeout-bounded, AST-validated subprocess sandbox.
+- **Calendar, Tasks, Memory & Local RAG**: Conflict-aware free slot discovery (`calendar.py`), prioritized tasks (`tasks.py`), semantic long-term memory (`memory.py` / `memory_tools.py`), and cosine-similarity document retrieval (`rag/ingest.py`, `rag/store.py`).
 
 ---
 
-## Dual Inference Engines: Cloud vs 100% Offline Local
+## Cloud Stack Summary
 
-Nexus AI adapts to your environment based on your `.env` configuration:
-
-| Component | Cloud Production Mode | 100% Offline Local Mode |
+| Component | Primary Implementation | Optional Fallback / Test Mode |
 |---|---|---|
-| Large Language Model | OpenAI GPT-4o | Local Ollama (`qwen2.5:1.5b`, fallback `qwen3:1.7b` with `think=False`) |
-| Speech-to-Text (STT) | OpenAI Whisper API | Local faster-whisper (`base.en`) |
-| Text-to-Speech (TTS) | OpenAI TTS-1 (`alloy` / `echo`) | Offline Piper ONNX (`en_US-lessac-medium`) + Edge-TTS fallback |
-| Turn Detection | Silero Neural VAD | Silero Neural VAD |
-| Tracing & Spans | LangSmith Cloud Tracing | Local SQLite Waterfall Spans |
-| Latency | Sub-500ms | ~150-350ms TTS, 100% GPU LLM |
+| Live Voice Transport | LiveKit Cloud WebRTC (`run_livekit.py`) | Direct REST `/api/stt` & `/api/tts` |
+| Speech-to-Text (STT) | Deepgram Flux (`flux-general-en` WS) & Nova-3 REST | OpenAI `whisper-1` (`sk-...` key) |
+| Text-to-Speech (TTS) | Deepgram Aura (`aura-2-andromeda-en`) | OpenAI `tts-1` (`sk-...` key) / Windows Speech CLI |
+| Turn Detection | Deepgram Flux native EOT (`TURN_DETECTION=stt`) + Silero VAD | Silero Neural VAD |
+| Primary LLM | Nemotron 3 Ultra via OpenRouter / NVIDIA NIM, or OpenAI API | `OPENAI_FALLBACK_MODEL` (`gpt-4o-mini`) or `FALLBACK_LLM_MODEL` |
+| Relational & Vector DB | External PostgreSQL (`DATABASE_URL`, e.g. Neon) | Isolated temp SQLite during `pytest` (`tests/conftest.py`) |
+| Session Cache & HITL | External Redis (`REDIS_URL`, e.g. Upstash) | In-memory `FakeRedis` during `pytest` |
+| Agent Orchestration | LangGraph `StateGraph` + `_FastHybridPostgresSaver` | Classic tool-calling fallback (`agent/main.py`) |
 
 ---
 
 ## Directory Structure
 
-```
+```text
 voice-assistant/
 ├── agent/
-│   ├── main.py                 # FastAPI REST and WebSocket API gateway
-│   ├── lc_tools.py             # LangChain @tool wrappers with interrupt() safety pauses
-│   ├── lc_agent.py             # LangGraph StateGraph agent and SQLite checkpointer
-│   ├── screening.py            # Bidirectional input/output guardrails engine
-│   ├── tracing.py              # Local SQLite and LangSmith execution tracer
-│   ├── persistence.py          # State persistence, WAL checkpointer, and health checks
-│   ├── livekit_worker.py       # LiveKit WebRTC voice agent worker
-│   ├── prompts.py              # System prompts, persona, and voice rules
-│   ├── safety.py               # Action safety policies and confirmation gating
-│   ├── confirm.py              # Natural language confirmation parser
-│   ├── session.py              # Multi-turn in-memory session buffer
-│   ├── memory.py               # Semantic user fact storage and recall
-│   ├── local_voice.py          # Local faster-whisper and Edge-TTS adapters
-│   ├── voice.py                # Standalone microphone loop runner
-│   ├── cli.py                  # Terminal interactive test interface
+│   ├── main.py                  # FastAPI REST, SSE, Auth, OAuth & WebSocket gateway
+│   ├── llm_config.py            # Unified OpenRouter / NVIDIA NIM / OpenAI / Deepgram resolver
+│   ├── lc_tools.py              # LangChain @tool wrappers with pre-mutation interrupt() gates
+│   ├── lc_agent.py              # LangGraph StateGraph loop & checkpointer runner
+│   ├── persistence.py           # Hybrid InMemory+PostgresSaver checkpointer & health checks
+│   ├── redis_store.py           # Redis session memory, HITL confirmations & task cache
+│   ├── livekit_worker.py        # LiveKit WebRTC + Deepgram Flux/Aura worker
+│   ├── voice_telemetry.py       # Per-turn EOU/STT/LLM/TTS latency tracker
+│   ├── voice.py                 # Spoken text cleaner & Deepgram / OpenAI / SAPI CLI audio helpers
+│   ├── local_voice.py           # Legacy local audio utility retained for fallback compatibility
+│   ├── screening.py             # Bidirectional input/output security & safety guardrails
+│   ├── tracing.py               # Background-flushed PostgreSQL & optional LangSmith tracer
+│   ├── prompts.py               # Master system prompt and voice formatting rules
+│   ├── safety.py                # Confirmation gating policy definitions
+│   ├── confirm.py               # Natural language yes/no confirmation intent parser
+│   ├── session.py               # Redis-backed + in-memory conversation turn buffer
+│   ├── memory.py                # Persistent semantic fact storage & recall
+│   ├── cli.py                   # Interactive terminal CLI chat runner
 │   └── tools/
-│       ├── medical.py          # Clinical pharmacology search engine
-│       ├── email.py            # Gmail OAuth + SMTP + bulk CSV sender
-│       ├── launcher.py         # OS application & website launcher
-│       ├── search.py           # Google News RSS and DuckDuckGo search
-│       ├── whatsapp.py         # WhatsApp messaging automation
-│       ├── calc.py             # AST-safe mathematical evaluation
-│       ├── coding.py           # Sandboxed Python execution REPL
-│       ├── calendar.py         # Calendar slots and event scheduling
-│       ├── tasks.py            # SQLite daily task management
-│       ├── docs.py             # Document search and note retrieval
-│       └── memory_tools.py     # Remember and forget tool bindings
+│       ├── search.py            # Universal web search (DuckDuckGo/Brave/RSS) & recall guard
+│       ├── medical.py           # Curated clinical DB + OpenFDA pharmacology search
+│       ├── email.py             # Gmail OAuth REST + SMTP + bulk CSV composer/sender
+│       ├── launcher.py          # Windows OS program & browser URL launcher
+│       ├── whatsapp.py          # Pre-filled WhatsApp Web conversation automation
+│       ├── calc.py              # AST-safe calculator (arithmetic, %, GST, discounts)
+│       ├── coding.py            # Isolated subprocess Python execution sandbox
+│       ├── calendar.py          # PostgreSQL calendar events & free slot detection
+│       ├── tasks.py             # Task CRUD backed by PostgreSQL + Redis
+│       ├── docs.py              # Indexed document search tool
+│       └── memory_tools.py      # Remember / forget tool interfaces
 ├── db/
-│   ├── schema.sql              # Database DDL schema (users, tokens, history, traces, OAuth)
-│   ├── models.py               # SQLite WAL-mode abstraction layer
-│   ├── nexus.db                # Primary application database
-│   └── checkpoints.sqlite      # LangGraph persistent thread checkpoint database
+│   ├── schema.sql               # Relational schema for PostgreSQL (23 tables) & test SQLite
+│   └── models.py                # Connection pool & data access layer (PostgreSQL + test SQLite)
 ├── evals/
-│   ├── run_suite.py            # Master evaluation suite runner (35 benchmarks)
-│   ├── harness.py              # Benchmark execution and scoring engine
-│   ├── metric_registry.py      # Thresholds and production promotion rules
-│   └── eval_*.py               # Modular test scripts (retriever, latency, cost, safety)
+│   ├── run_suite.py             # Master evaluation suite orchestrator
+│   ├── harness.py               # Evaluation harness & JSON reporting
+│   ├── benchmark.py             # Agent & retriever latency/cost benchmarks
+│   ├── benchmark_voice.py       # Hardware profiler & voice WER/CER/latency telemetry runner
+│   ├── metric_registry.py       # Metric pass thresholds & promotion rules
+│   └── eval_*.py                # Modular retrieval, latency, cost, safety, and toxicity evals
 ├── rag/
-│   ├── ingest.py               # Document chunking and embedding pipeline
-│   └── store.py                # Cosine similarity vector store
+│   ├── ingest.py                # Document chunking & embedding ingestion pipeline
+│   └── store.py                 # Vector similarity store (PostgreSQL + cosine reranking)
 ├── tests/
-│   ├── test_screening_and_tracing.py # Guardrails, local tracing, and persistence tests
-│   ├── test_langgraph_safety.py# LangGraph interrupts and human-in-the-loop safety tests
-│   ├── test_agent.py           # Agent workflow and safety gating tests
-│   ├── test_auth_and_history.py# Authentication, tokens, and history tests
-│   ├── test_calc_and_session.py# Math engine and session isolation tests
-│   ├── test_email.py           # OAuth, SMTP, and bulk email tests
-│   ├── test_launcher.py        # App targets and query extraction tests
-│   ├── test_livekit.py         # WebRTC tokens and agent tool tests
-│   ├── test_medical.py         # Pharmacology database and topic filter tests
-│   ├── test_voice.py           # Audio transcription and text sanitization tests
-│   └── test_whatsapp.py        # WhatsApp link generation and contact tests
+│   ├── conftest.py              # Automated temp SQLite + FakeRedis isolation fixture
+│   ├── test_stack_and_universal_search.py  # Stack config, Redis, memory guard & search routing
+│   ├── test_bug_fixes_regression.py        # End-to-end regression suite
+│   ├── test_langgraph_safety.py # LangGraph interrupts & HITL resumption
+│   ├── test_screening_and_tracing.py       # Guardrails, tracing & persistence checks
+│   ├── test_livekit.py          # LiveKit endpoints, Deepgram config & voice tools
+│   └── test_*.py                # Unit tests for auth, calc, email, launcher, medical, voice, whatsapp
 ├── web/
-│   ├── index.html              # ChatGPT-style executive web interface
-│   ├── app.js                  # LiveKit WebRTC client, state, and audio visualizer
-│   └── style.css               # Styling and layout definitions
-├── run_server.py               # FastAPI backend entrypoint (port 8000)
-├── run_livekit.py              # LiveKit agent worker entrypoint
-├── run_voice.py                # Standalone local desktop microphone runner
-├── run_golden_tests.py         # Golden Dataset validation runner
-├── requirements.txt            # Python dependencies
-└── .env.example                # Sample environment configuration template
+│   ├── index.html               # Executive web dashboard
+│   ├── app.js                   # LiveKit WebRTC client, SSE handler & tool cards
+│   └── style.css                # Dashboard styles
+├── run_server.py                # FastAPI HTTP/WebSocket server entrypoint (port 8000)
+├── run_livekit.py               # LiveKit Cloud WebRTC worker entrypoint
+├── run_voice.py                 # Standalone terminal microphone/speaker loop
+├── run_golden_tests.py          # Golden scenario suite runner
+├── docker-compose.yml           # Container deployment definition
+├── DEPLOYMENT.md                # Cloud deployment guide (PostgreSQL, Redis, LiveKit, Render/VPS)
+├── requirements.txt             # Python dependencies
+└── .env.example                 # Template configuration for all services
 ```
 
 ---
@@ -255,180 +198,121 @@ voice-assistant/
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/chat` | Main chat endpoint supporting both classic dispatcher and LangGraph agent runs. |
-| `POST` | `/api/chat/confirm` | Resumes a paused execution interrupted for human-in-the-loop approval. |
-| `POST` | `/api/langgraph/chat` | Dedicated LangGraph agent turn execution endpoint. |
-| `POST` | `/api/screening/check` | Evaluates arbitrary input or output text against the guardrails screening engine. |
-| `GET` | `/api/traces` | Lists recent execution waterfall spans and latency metrics from SQLite. |
-| `GET` | `/api/traces/{trace_id}` | Retrieves full span details and timing trees for a specific trace. |
-| `DELETE` | `/api/traces` | Clears stored execution traces. |
-| `GET` | `/api/checkpoints` | Lists stored persistent LangGraph thread IDs. |
-| `GET` | `/api/checkpoints/{session_id}` | Returns checkpoint state, message count, and pending approval interrupts. |
-| `GET` | `/api/persistence/health` | Validates database connectivity, WAL mode, checkpointer status, and table counts. |
-| `GET` | `/api/livekit/token` | Generates cryptographically signed LiveKit WebRTC audio room tokens. |
-| `POST` | `/api/stt` | Transcribes uploaded speech audio files (Whisper or local faster-whisper). |
-| `POST` | `/api/tts` | Synthesizes text to MP3 audio (OpenAI TTS-1 or local Edge-TTS). |
-| `WS` | `/ws/voice/{session_id}` | Real-time bidirectional WebSocket voice and text event stream. |
+| `GET` | `/health`, `/api/health` | Service, LLM, PostgreSQL, Redis, and Deepgram readiness check. |
+| `POST` | `/api/auth/signup`, `/api/auth/login`, `/api/auth/logout`, `GET /api/auth/me` | User account authentication and session bearer tokens. |
+| `GET/POST` | `/api/auth/google/url`, `/callback`, `/status`, `/disconnect` | 1-click Google OAuth flow for Gmail access. |
+| `POST` | `/api/chat` | Primary conversational turn endpoint (LangGraph + screening + tool dispatch). |
+| `POST` | `/api/chat/confirm` | Resumes interrupted HITL tool calls (`send_email`, `delete_task`, `create_event`). |
+| `POST` | `/api/langgraph/chat` | Direct LangGraph agent turn execution endpoint. |
+| `POST` | `/api/screening/check` | Evaluates input or output strings against screening guardrails. |
+| `GET` | `/api/livekit/token`, `/api/livekit/status` | Generates unique-room WebRTC tokens and reports LiveKit worker readiness. |
+| `GET` | `/api/updates/stream`, `POST /api/updates/publish` | Server-Sent Events stream for real-time voice transcripts, news cards, and telemetry. |
+| `GET` | `/api/metrics/livekit`, `GET /api/news` | Voice latency metrics (P50/P95) and cached live news summaries. |
+| `POST` | `/api/stt`, `POST /api/tts` | REST Speech-to-Text (Deepgram Nova-3 / OpenAI Whisper) & Text-to-Speech (Deepgram Aura / OpenAI TTS-1). |
+| `GET/DELETE` | `/api/history`, `/api/history/{session_id}`, `/api/sessions/{target_id}` | Conversation session listing, retrieval, and cleanup. |
+| `GET/DELETE` | `/api/traces`, `/api/traces/{trace_id}`, `/api/langsmith/status` | Local execution waterfall traces and LangSmith status probe. |
+| `GET` | `/api/checkpoints`, `/api/checkpoints/{session_id}`, `/api/persistence/health` | LangGraph thread inspection and PostgreSQL + Redis persistence health check. |
+| `WS` | `/ws/voice/{session_id}` | Bidirectional WebSocket voice/text event stream. |
 
 ---
 
 ## Quickstart Guide
 
 ### 1. Prerequisites
-- Python 3.11 or higher installed on your machine.
-- Git installed.
-- (Optional) [Ollama](https://ollama.ai/) installed if running in 100% local offline mode.
+- Python 3.11+
+- External **PostgreSQL** (`DATABASE_URL`, e.g., Neon) and **Redis** (`REDIS_URL`, e.g., Upstash)
+- **LiveKit Cloud** credentials (`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`)
+- **Deepgram API key** (`DEEPGRAM_API_KEY`) for Flux STT and Aura TTS
+- **LLM API key** (`OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, or `OPENAI_API_KEY`)
 
-### 2. Clone and Setup Environment
+### 2. Install Dependencies
 
 ```bash
-# Clone the repository
 git clone https://github.com/keshav045/voice-assistant.git
 cd voice-assistant
 
-# Create virtual environment
 python -m venv .venv
-
-# Activate virtual environment
 # Windows PowerShell:
 .venv\Scripts\Activate.ps1
-# Windows Command Prompt:
-.venv\Scripts\activate.bat
 # Linux / macOS:
 source .venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
-
-# (Optional) Download offline Piper ONNX voice & pull local Ollama models
-python -m piper.download_voices en_US-lessac-medium --download-dir models/piper
-ollama pull qwen2.5:1.5b
-ollama pull qwen3:1.7b
 ```
 
-### 3. Configure Environment Variables
+### 3. Configure `.env`
 
-Copy the example environment template:
+Copy `.env.example` to `.env` and populate your credentials (see [`.env.example`](.env.example) for the complete reference):
 
 ```bash
 cp .env.example .env
 ```
 
-Open `.env` in your code editor and populate your settings:
-
 ```ini
-# Core LLM API Key (leave empty or use 'ollama' if using local Ollama)
-OPENAI_API_KEY=ollama
+# LLM (OpenRouter Nemotron 3 Ultra, NVIDIA NIM, or OpenAI API)
+OPENROUTER_API_KEY=your-openrouter-api-key
+OPENAI_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+# Optional direct OpenAI key (used as primary when OPENAI_BASE_URL is api.openai.com, or automatic fallback)
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_FALLBACK_MODEL=gpt-4o-mini
 
-# Local Ollama Configuration (defaults to 127.0.0.1:11434)
-OPENAI_BASE_URL=http://localhost:11434/v1
-OPENAI_MODEL=qwen2.5:1.5b
-FALLBACK_LLM_MODEL=qwen3:1.7b
+# Deepgram Flux (STT) & Aura (TTS)
+DEEPGRAM_API_KEY=your-deepgram-api-key
+DEEPGRAM_STT_MODEL=flux-general-en
+DEEPGRAM_REST_STT_MODEL=nova-3
+DEEPGRAM_TTS_MODEL=aura-2-andromeda-en
+TURN_DETECTION=stt
 
-# Offline Speech Recognition & Synthesis
-WHISPER_MODEL_SIZE=base.en
-PIPER_VOICE=en_US-lessac-medium
-# PIPER_MODEL_PATH=models/piper/en_US-lessac-medium.onnx
+# Cloud PostgreSQL & Redis
+DATABASE_URL=postgresql://user:password@ep-example.region.aws.neon.tech/neondb?sslmode=require
+REDIS_URL=rediss://default:password@example.upstash.io:6379
 
-# Optional: LangSmith Cloud Tracing (leave false for 100% local SQLite tracing)
-LANGCHAIN_TRACING_V2=false
-LANGSMITH_API_KEY=your-langsmith-api-key-here
-LANGSMITH_PROJECT=nexus-ai-assistant
-
-# LiveKit WebRTC Cloud Credentials (get free keys at cloud.livekit.io)
+# LiveKit Cloud WebRTC
 LIVEKIT_URL=wss://your-project.livekit.cloud
 LIVEKIT_API_KEY=your-livekit-api-key
-LIVEKIT_API_SECRET=your-livekit-api-secret
-
-# Optional: Google OAuth 2.0 Credentials (for 1-click Gmail sending)
-GOOGLE_CLIENT_ID=your-google-client-id.apps.googleusercontent.com
-GOOGLE_CLIENT_SECRET=your-google-client-secret
-
-# Optional: Direct Gmail SMTP Fallback
-SENDER_EMAIL=your-email@gmail.com
-SENDER_APP_PASSWORD=your-16-char-app-password
+LIVEKIT_API_SECRET=your_secret_here
 ```
 
-### 4. Start the Application
+### 4. Start the Server & Voice Worker
 
-You need two processes running: the FastAPI backend and the LiveKit WebRTC worker.
-
-**Terminal 1 (Backend & Web Interface):**
+**Terminal 1 — FastAPI Backend & Web Dashboard (`http://localhost:8000`):**
 ```bash
 .venv\Scripts\python.exe run_server.py
 ```
-The web dashboard is now running at `http://localhost:8000`.
 
-**Terminal 2 (LiveKit Voice Worker):**
+**Terminal 2 — LiveKit WebRTC Voice Worker:**
 ```bash
 .venv\Scripts\python.exe run_livekit.py dev
 ```
-The voice worker connects to LiveKit Cloud and awaits incoming audio room joins.
 
 ---
 
-## Example Voice Commands
+## Testing & Evaluation
 
-| Category | Voice Command | System Action |
-|---|---|---|
-| Live News | "What is the latest world news?" | Queries Google News RSS and DuckDuckGo, summarizes top stories, and asks an engaging follow-up. |
-| Live Sports | "What is the current India vs New Zealand cricket score?" | Fetches real-time scorecards and reports match status directly. |
-| Medicine Search | "What is Dolo 650 used for and what is the dosage?" | Retrieves pharmacology data from curated database and OpenFDA, delivering clinical details and disclaimers. |
-| Autonomous Email | "Send an email to alex@example.com about tomorrow's 4 PM sync" | Composes a professional subject and body, and delivers directly via authenticated Gmail. |
-| App Launcher | "Open YouTube and search for crazy physics experiments" | Launches browser to YouTube search results natively on your Windows desktop. |
-| App Launcher | "Open Calculator" | Opens native Windows Calculator program. |
-| WhatsApp Message | "Message Rahul on WhatsApp saying meeting starts in 10 minutes" | Generates WhatsApp Web conversation URL and opens chat with message drafted. |
-| Safe Calculator | "Calculate 18 percent GST on 4500 and divide by 3" | Evaluates math safely via AST parser and speaks the result. |
-| Python Runner | "Run python: print([x**2 for x in range(1, 6)])" | Executes script in isolated Python sandbox and returns standard output. |
-| Task Manager | "Add a high priority task to review pull request" | Saves task to SQLite database with priority and timestamp. |
-| Memory Storage | "Remember that my employee ID is 4082" | Saves semantic fact into persistent memory. |
-| Memory Recall | "What is my employee ID?" | Recalls stored fact from long-term database. |
-
----
-
-## Test Suites & Verification
-
-The codebase includes testing across three rigorous validation frameworks:
-
-### 1. Pytest Unit Test Suite (120 Tests)
-Covers all modules, tools, screening policies, local tracing spans, checkpointer persistence, database CRUD, LiveKit/Piper offline voice, and security gates:
+### 1. Pytest Unit & Regression Suite (141 Tests)
+All tests run isolated in temporary SQLite + in-memory `FakeRedis` (`tests/conftest.py`) with zero changes to production cloud databases:
 ```bash
-.venv\Scripts\python.exe -m pytest tests/ -v
+.venv\Scripts\python.exe -m pytest -v
 ```
-**Status: 120 passed in 48.79s (100% pass rate).**
+**Latest verified run: `141 passed` (100% pass rate).**
 
-### 2. Master Evaluation Suite (35 Benchmarks)
-Evaluates retrieval accuracy, latency, cost profiling, safety gating, and prompt leakage defense:
+### 2. Evaluation Harness
+Evaluates retrieval accuracy, reranking, latency, cost, leakage defense, safety gating, toxicity blocking, and ops readiness:
 ```bash
 .venv\Scripts\python.exe -m evals.run_suite
 ```
-**Status: 35/35 passed (100% pass rate, Production Promotion Approved).**
-
-### 3. Golden Test Dataset (79 Scenarios)
-End-to-end multi-turn conversation and tool calling verification with local Ollama models:
-```bash
-.venv\Scripts\python.exe run_golden_tests.py
-```
-**Status: Verified selectively across calculator (6/6), get_current_time (4/4), medical_search (5/5), and routing (7/8).**
+*(Latest report in `evals/suite_report.json`: `36/37` passed, `97.3%` pass rate.)*
 
 ---
 
-## Deployment Options
+## Deployment
 
-### Docker Compose
-Deploy as a containerized stack with SQLite volume persistence:
-```bash
-docker-compose up -d --build
-```
-Health checks are automatically monitored on `http://localhost:8000/health`.
-
-### Cloud Hosting (Render, Railway, Fly.io, or VPS)
-1. Add environment variables from `.env` into your cloud provider's secrets manager.
-2. Set the startup command to `python run_server.py`.
-3. Set the LiveKit worker background process command to `python run_livekit.py dev`.
+- **Docker Compose**: Run `docker-compose up -d --build` with `.env` populated (`DATABASE_URL`, `REDIS_URL`, `DEEPGRAM_API_KEY`, `LIVEKIT_*`, and LLM keys).
+- **Cloud Hosting Guide**: See [DEPLOYMENT.md](DEPLOYMENT.md) for Neon PostgreSQL, Upstash Redis, LiveKit Cloud, OpenRouter/NVIDIA NIM, and Render/VPS worker setup.
 
 ---
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE). Feel free to adapt, extend, and build on top of it.
+This project is licensed under the [MIT License](LICENSE).
