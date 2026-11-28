@@ -328,9 +328,14 @@ def run_langgraph_turn(
             span["status"] = "error"
             span["outputs"] = {"error": str(exc)}
             logger.error(f"LangGraph execution error on session {session_id}: {exc}", exc_info=True)
+            low_err = str(exc).lower()
+            if "429" in low_err or "rate limit" in low_err or "free-models-per-day" in low_err:
+                spoken_err = "My OpenRouter free model daily request limit was reached. Please wait for the reset or add another API key."
+            else:
+                spoken_err = "I encountered an error processing your request."
             return {
                 "reply": f"I encountered an error executing this request: {exc}",
-                "spoken": "I encountered an error processing your request.",
+                "spoken": spoken_err,
                 "needs_confirmation": False,
                 "tool_calls_executed": [],
                 "status": "error",

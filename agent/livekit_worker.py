@@ -881,6 +881,19 @@ async def _sync_tool_side_effects(exec_tools: list[dict], user_text: str) -> Non
             })
 
 
+def _friendly_llm_error_message(err_text: str) -> str:
+    """Return a concise spoken diagnosis when every configured LLM provider fails."""
+    low = (err_text or "").lower()
+    if "429" in low or "rate limit" in low or "free-models-per-day" in low or "quota" in low:
+        return (
+            "I heard you clearly, but the free OpenRouter daily request limit is reached. "
+            "Please wait for the reset or add a funded OpenRouter, NVIDIA NIM, or OpenAI key."
+        )
+    if "401" in low or "unauthorized" in low or "invalid api key" in low or "authentication" in low:
+        return "I heard you, but my language model API key was rejected. Please check your API key configuration."
+    return "I heard you, but my language model could not generate a reply right now. Please try again in a moment."
+
+
 class NexusVoiceAgent(Agent):
     """Primary voice-first Nexus AI agent with LangGraph orchestration and universal live search."""
 
@@ -940,7 +953,7 @@ class NexusVoiceAgent(Agent):
         tools: list[llm.Tool],
         model_settings: Any,
     ):
-        """Stream prefetched search or LangGraph orchestrated response, falling back to Agent.default.llm_node."""
+        """Stream prefetched search or LangGraph orchestrated response, falling back cleanly on LLM errors."""
         state = _get_lk_state()
         if state.prefetched_spoken_reply:
             direct_reply = state.prefetched_spoken_reply
@@ -951,6 +964,7 @@ class NexusVoiceAgent(Agent):
         user_text = state.last_user_transcript or _extract_latest_user_text(chat_ctx)
         use_lg_voice = _env_flag("USE_LANGGRAPH_VOICE", default=False)
         llm_cfg = resolve_llm_config()
+        lg_error_text = ""
         if use_lg_voice and llm_cfg.get("configured") and user_text:
             try:
                 from agent.lc_agent import resume_langgraph_turn, run_langgraph_turn
@@ -981,11 +995,29 @@ class NexusVoiceAgent(Agent):
                     if spoken_txt:
                         yield spoken_txt
                         return
+                else:
+                    lg_error_text = str(lg_res.get("reply") or lg_res.get("spoken") or "")
             except Exception as lg_err:
+                lg_error_text = str(lg_err)
                 logger.warning(f"LiveKit LangGraph turn fallback to default llm_node: {lg_err}")
 
-        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
-            yield chunk
+        has_distinct_fallback = bool(
+            os.environ.get("FALLBACK_LLM_MODEL", "").strip()
+            or (llm_cfg.get("provider") != "openai" and llm_cfg.get("openai_api_key"))
+        )
+        if lg_error_text and not has_distinct_fallback and ("429" in lg_error_text or "rate limit" in lg_error_text.lower()):
+            yield _friendly_llm_error_message(lg_error_text)
+            return
+
+        emitted_any = False
+        try:
+            async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+                emitted_any = True
+                yield chunk
+        except Exception as llm_err:
+            logger.error(f"LiveKit default llm_node failed: {llm_err}")
+            if not emitted_any:
+                yield _friendly_llm_error_message(str(llm_err))
 
     @llm.function_tool
     async def handoff_to_news_anchor(self, topic: str = "top"):

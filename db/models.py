@@ -174,9 +174,15 @@ class _PgConnectionWrapper:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         try:
             if exc_type is not None:
-                self._conn.rollback()
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
         finally:
-            self._ctx.__exit__(exc_type, exc_val, exc_tb)
+            try:
+                self._ctx.__exit__(exc_type, exc_val, exc_tb)
+            except Exception:
+                pass
 
 
 def _get_pg_pool(pg_url: str) -> Any:
@@ -197,6 +203,9 @@ def _get_pg_pool(pg_url: str) -> Any:
         conninfo=pg_url,
         min_size=1,
         max_size=10,
+        max_idle=120.0,
+        max_lifetime=600.0,
+        check=ConnectionPool.check_connection,
         kwargs={"row_factory": dict_row, "prepare_threshold": 0},
     )
     _PG_POOL = pool

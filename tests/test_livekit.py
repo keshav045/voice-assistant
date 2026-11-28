@@ -481,3 +481,28 @@ def test_voice_diagnosis_tools_entities_manifest_and_recorder(monkeypatch, tmp_p
     ])
     assert filtered == "What time is it in London?"
 
+
+@pytest.mark.asyncio
+async def test_livekit_llm_node_speaks_friendly_error_on_429(monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from livekit.agents import Agent
+    from agent.livekit_worker import LiveKitSessionState, NexusVoiceAgent, _LK_STATE
+
+    monkeypatch.setenv("USE_LANGGRAPH_VOICE", "false")
+    state = LiveKitSessionState(user_id="guest", last_user_transcript="hello")
+    tok = _LK_STATE.set(state)
+    try:
+        agent = NexusVoiceAgent()
+
+        async def broken_default_llm(*args, **kwargs):
+            raise RuntimeError("Error code: 429 - Rate limit exceeded: free-models-per-day")
+            yield ""
+
+        with patch.object(Agent.default, "llm_node", side_effect=broken_default_llm):
+            chunks = [c async for c in agent.llm_node(chat_ctx=MagicMock(), tools=[], model_settings={})]
+
+        assert len(chunks) == 1
+        assert "rate limit" in chunks[0].lower() or "daily request limit" in chunks[0].lower()
+    finally:
+        _LK_STATE.reset(tok)
+
