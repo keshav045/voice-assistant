@@ -7,7 +7,6 @@ services:
     dockerContext: .
     healthCheckPath: /health
     envVars:
-      - fromGroup: nexus-voice-env
       - key: START_LIVEKIT_WORKER
         value: "true"
       - key: LIVEKIT_IDLE_PROCESSES
@@ -18,25 +17,6 @@ services:
         value: "1"
       - key: RELOAD
         value: "false"
-
-# Optional dedicated LiveKit Background Worker (requires Render paid 'starter' plan or higher).
-# If enabled, set START_LIVEKIT_WORKER="false" on nexus-voice-assistant above and set
-# BACKEND_URL="https://your-service.onrender.com" inside nexus-voice-env.
-#  - type: worker
-#    name: nexus-voice-worker
-#    runtime: docker
-#    plan: starter
-#    dockerfilePath: ./Dockerfile
-#    dockerContext: .
-#    dockerCommand: python run_livekit.py start
-#    envVars:
-#      - fromGroup: nexus-voice-env
-#      - key: LIVEKIT_IDLE_PROCESSES
-#        value: "1"
-
-envVarGroups:
-  - name: nexus-voice-env
-    envVars:
       - key: OPENROUTER_API_KEY
         sync: false
       - key: NVIDIA_API_KEY
@@ -87,3 +67,18 @@ envVarGroups:
         value: Asia/Kolkata
       - key: LOG_LEVEL
         value: info
+
+# Optional dedicated LiveKit Background Worker (requires Render paid 'starter' plan or higher).
+# If enabled, set START_LIVEKIT_WORKER="false" on nexus-voice-assistant above, copy the same
+# secret env vars onto nexus-voice-worker (or link a manual Render Environment Group via fromGroup),
+# and set BACKEND_URL="https://your-service.onrender.com".
+#  - type: worker
+#    name: nexus-voice-worker
+#    runtime: docker
+#    plan: starter
+#    dockerfilePath: ./Dockerfile
+#    dockerContext: .
+#    dockerCommand: python run_livekit.py start
+#    envVars:
+#      - key: LIVEKIT_IDLE_PROCESSES
+#        value: "1"

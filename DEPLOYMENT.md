@@ -97,11 +97,11 @@ Nexus is fully containerized and automatically adheres to dynamic cloud port bin
 #### 1. Deploy on Render (Blueprint via `render.yaml`)
 1. Push your repository to GitHub (`keshav045/voice-assistant`).
 2. In the [Render Dashboard](https://dashboard.render.com), click **New +** -> **Blueprint** and select your repository.
-3. Render reads `render.yaml` and creates the shared environment group `nexus-voice-env` plus the `nexus-voice-assistant` Docker web service (`plan: free`, with `START_LIVEKIT_WORKER=true` and `/health` check).
-4. Enter your secret values when prompted (`OPENROUTER_API_KEY` or `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, plus optional Gmail/Google OAuth keys) and click **Apply**.
+3. Render reads `render.yaml` and creates the `nexus-voice-assistant` Docker web service (`plan: free`, with `START_LIVEKIT_WORKER=true` and `/health` check).
+4. Enter your secret values when prompted (`OPENROUTER_API_KEY` or `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, plus optional Gmail/Google OAuth keys) and click **Deploy Blueprint** (or update them anytime under **Environment**).
 5. Once live, copy your `https://<your-service>.onrender.com` URL:
    - Leave `GOOGLE_REDIRECT_URI` unset (it auto-resolves to `https://<your-service>.onrender.com/api/auth/google/callback`) and add that exact callback URL to **Google Cloud Console -> Credentials -> Authorized redirect URIs**.
-6. *(Optional Paid Scale-Out)*: To run `run_livekit.py start` in a dedicated Render Background Worker (`plan: starter`), uncomment `nexus-voice-worker` in `render.yaml`, set `START_LIVEKIT_WORKER=false` on the web service, and add `BACKEND_URL=https://<your-service>.onrender.com` to `nexus-voice-env`.
+6. *(Optional Paid Scale-Out)*: To run `run_livekit.py start` in a dedicated Render Background Worker (`plan: starter`), uncomment `nexus-voice-worker` in `render.yaml`, set `START_LIVEKIT_WORKER=false` on the web service, share secrets via a Render Environment Group, and add `BACKEND_URL=https://<your-service>.onrender.com`.
 
 #### 2. Deploy on Railway
 1. Install Railway CLI or connect via the [Railway Dashboard](https://railway.app).
