@@ -306,6 +306,32 @@ class TestSendEmailOffline:
         assert r["success"] is True
         assert "sarah" in r["spoken"].lower()
 
+    def test_logged_in_user_search_reads_own_gmail_and_no_guest_krish_fallback(self):
+        from agent.tools import email as email_mod
+        from db.models import db_save_user_email_profile, db_get_user_email_profile
+
+        db_save_user_email_profile(user_id="krish", sender_name="Krish", sender_email="krish@gmail.com", sender_password="x" * 16)
+        assert db_get_user_email_profile("guest") is None
+
+        fake_inbox = {
+            "success": True,
+            "emails": [{"id": "g1", "sender": "boss@company.com", "subject": "Q4 Review", "snippet": "Starts at 2 PM", "date": "Today", "unread": True}],
+        }
+        with patch.object(email_mod, "_get_fresh_google_access_token", return_value=("tok_alice", "alice@gmail.com")), \
+             patch.object(email_mod, "_fetch_gmail_messages", return_value=fake_inbox), \
+             patch.object(email_mod, "_fetch_gmail_message_detail", return_value=fake_inbox["emails"][0]):
+            res = email_mod.search_email(query="Review", max_results=3, user_id="alice_id")
+            assert res["success"] is True
+            assert res["source"] == "gmail"
+            assert res["account"] == "alice@gmail.com"
+            assert "alice@gmail.com" in res["spoken"]
+            assert res["emails"][0]["subject"] == "Q4 Review"
+
+            s_res = email_mod.summarize_email(id="g1", user_id="alice_id")
+            assert s_res["success"] is True
+            assert s_res["source"] == "gmail"
+            assert "Q4 Review" in s_res["spoken"]
+
     def test_draft_reply_creates_draft(self):
         from agent.tools.email import draft_reply
         r = draft_reply(id="test@ex.com", points="Key points here")

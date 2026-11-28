@@ -1612,7 +1612,9 @@ def get_google_auth_url(request: Request, authorization: Optional[str] = Header(
 
     scopes = [
         "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/gmail.readonly",
         "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
     ]
     state_payload = json.dumps({"user_id": user_id})
     state_b64 = base64.urlsafe_b64encode(state_payload.encode("utf-8")).decode("utf-8")

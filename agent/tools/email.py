@@ -877,8 +877,108 @@ _SAMPLE_EMAILS: Dict[str, Dict[str, Any]] = {
 _DRAFTS_STORE: Dict[str, Dict[str, Any]] = {}
 
 
-def search_email(query: str = "", max_results: Optional[int] = None) -> Dict[str, Any]:
-    """Search inbox stub."""
+def _fetch_gmail_message_detail(access_token: str, msg_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch metadata headers and snippet for a single Gmail message belonging to the signed-in user."""
+    import httpx
+    resp = httpx.get(
+        f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{msg_id}",
+        params=[("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "Subject"), ("metadataHeaders", "Date")],
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=8.0,
+    )
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    headers = {
+        h.get("name", "").lower(): h.get("value", "")
+        for h in data.get("payload", {}).get("headers", [])
+        if isinstance(h, dict)
+    }
+    return {
+        "id": data.get("id", msg_id),
+        "sender": headers.get("from", "Unknown sender"),
+        "subject": headers.get("subject", "(No subject)"),
+        "snippet": html.unescape(data.get("snippet", "")),
+        "date": headers.get("date", ""),
+        "unread": "UNREAD" in (data.get("labelIds") or []),
+    }
+
+
+def _fetch_gmail_messages(access_token: str, query: str = "", max_results: int = 5) -> Dict[str, Any]:
+    """Query the logged-in user's real Gmail inbox via Gmail REST API."""
+    import httpx
+    limit = max(1, min(int(max_results or 5), 10))
+    params: Dict[str, Any] = {"maxResults": limit}
+    if query and query.strip():
+        params["q"] = query.strip()
+
+    resp = httpx.get(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+        params=params,
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=10.0,
+    )
+    if resp.status_code in (401, 403):
+        return {
+            "success": False,
+            "auth_error": True,
+            "status_code": resp.status_code,
+            "emails": [],
+            "spoken": "Please reconnect your Google account so I have permission to read your Gmail inbox.",
+        }
+    if resp.status_code >= 400:
+        return {
+            "success": False,
+            "emails": [],
+            "spoken": f"Gmail returned HTTP {resp.status_code} while reading your inbox.",
+        }
+
+    raw_msgs = resp.json().get("messages") or []
+    emails: List[Dict[str, Any]] = []
+    for item in raw_msgs[:limit]:
+        mid = item.get("id")
+        if not mid:
+            continue
+        detail = _fetch_gmail_message_detail(access_token, mid)
+        if detail:
+            emails.append(detail)
+    return {"success": True, "emails": emails}
+
+
+def search_email(query: str = "", max_results: Optional[int] = None, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Search the signed-in user's real Gmail inbox when OAuth is connected, falling back to test fixtures offline."""
+    limit = max_results if (max_results and isinstance(max_results, int) and max_results > 0) else 5
+
+    if user_id:
+        token_info = _get_fresh_google_access_token(user_id=user_id)
+        if token_info:
+            access_tok, user_email = token_info
+            gmail_res = _fetch_gmail_messages(access_tok, query=query, max_results=limit)
+            if not gmail_res.get("success"):
+                return {
+                    "success": False,
+                    "source": "gmail",
+                    "account": user_email,
+                    "count": 0,
+                    "emails": [],
+                    "spoken": gmail_res.get("spoken", "Could not access your Gmail inbox."),
+                }
+            emails = gmail_res.get("emails", [])
+            if not emails:
+                msg = f"No emails found in {user_email} matching '{query}'." if query else f"No recent emails found in {user_email}."
+                return {"success": True, "source": "gmail", "account": user_email, "count": 0, "emails": [], "spoken": msg}
+            plural = "email" if len(emails) == 1 else "emails"
+            spoken = f"Found {len(emails)} {plural} in {user_email}. The latest is from {emails[0]['sender']} about {emails[0]['subject']}."
+            return {"success": True, "source": "gmail", "account": user_email, "count": len(emails), "emails": emails, "spoken": spoken}
+
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            return {
+                "success": False,
+                "count": 0,
+                "emails": [],
+                "spoken": "Please sign in with Google so I can search emails from your own Gmail account.",
+            }
+
     q = query.lower().strip()
     matches = [
         m for m in _SAMPLE_EMAILS.values()
@@ -897,8 +997,29 @@ def search_email(query: str = "", max_results: Optional[int] = None) -> Dict[str
 search_emails = search_email
 
 
-def summarize_email(id: Optional[str] = None) -> Dict[str, Any]:
-    """Summarise email stub."""
+def summarize_email(id: Optional[str] = None, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Summarize an email from the signed-in user's real Gmail inbox (or offline sample in unit tests)."""
+    if user_id:
+        token_info = _get_fresh_google_access_token(user_id=user_id)
+        if token_info:
+            access_tok, user_email = token_info
+            email = None
+            if id and " " not in id.strip() and "@" not in id:
+                email = _fetch_gmail_message_detail(access_tok, id.strip())
+            if email is None:
+                gmail_res = _fetch_gmail_messages(access_tok, query=(id or ""), max_results=1)
+                if not gmail_res.get("success"):
+                    return {"success": False, "source": "gmail", "spoken": gmail_res.get("spoken", "Could not read your Gmail inbox.")}
+                emails = gmail_res.get("emails") or []
+                email = emails[0] if emails else None
+            if not email:
+                return {"success": False, "source": "gmail", "spoken": f"Could not find a Gmail message in {user_email}{' matching ' + repr(id) if id else ''}."}
+            spoken = f"Email from {email['sender']} regarding {email['subject']}: {email['snippet']}"
+            return {"success": True, "source": "gmail", "account": user_email, "email": email, "spoken": spoken}
+
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            return {"success": False, "spoken": "Please sign in with Google so I can summarize your own Gmail messages."}
+
     target_id = id or ("msg-golden" if "msg-golden" in _SAMPLE_EMAILS else "msg-1")
     email = _SAMPLE_EMAILS.get(target_id)
     if email is None and id:

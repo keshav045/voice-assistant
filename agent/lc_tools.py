@@ -263,7 +263,7 @@ def get_current_time(timezone: str = "Asia/Kolkata") -> str:
 def search_emails(query: str = "", max_results: int = 5) -> str:
     """Search inbox emails by keyword or sender name."""
     try:
-        res = email_impl.search_email(query=query, max_results=max_results)
+        res = email_impl.search_email(query=query, max_results=max_results, user_id=_resolve_uid(None))
         return res.get("spoken") or "No matching emails found."
     except Exception as e:
         return f"Error searching emails: {e}"
@@ -273,7 +273,7 @@ def search_emails(query: str = "", max_results: int = 5) -> str:
 def summarize_email(id: str = "") -> str:
     """Provide a concise summary of a specific email by ID or sender keyword."""
     try:
-        res = email_impl.summarize_email(id=id or None)
+        res = email_impl.summarize_email(id=id or None, user_id=_resolve_uid(None))
         return res.get("spoken") or "Could not find email to summarize."
     except Exception as e:
         return f"Error summarizing email: {e}"

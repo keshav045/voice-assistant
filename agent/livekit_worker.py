@@ -572,7 +572,7 @@ async def search_emails(query: str = "", max_results: int = 5) -> str:
     """Search inbox emails by keyword or sender name."""
     state = _get_lk_state()
     try:
-        res = await asyncio.to_thread(email.search_email, query=query, max_results=max_results)
+        res = await asyncio.to_thread(email.search_email, query=query, max_results=max_results, user_id=state.user_id)
         state.current_turn_tools.append({"tool": "search_emails", "args": {"query": query, "max_results": max_results}, "result": res})
         return res.get("spoken") or "No matching emails found."
     except Exception as e:
@@ -584,7 +584,7 @@ async def summarize_email(id: str = "") -> str:
     """Summarize an email message by ID or sender keyword."""
     state = _get_lk_state()
     try:
-        res = await asyncio.to_thread(email.summarize_email, id=id or None)
+        res = await asyncio.to_thread(email.summarize_email, id=id or None, user_id=state.user_id)
         state.current_turn_tools.append({"tool": "summarize_email", "args": {"id": id}, "result": res})
         return res.get("spoken") or "Could not find email."
     except Exception as e:

@@ -1223,9 +1223,6 @@ def db_get_user_email_profile(user_id: Optional[str] = None) -> Optional[Dict[st
     with get_db_connection() as conn:
         cur = conn.execute("SELECT * FROM user_email_profiles WHERE user_id = ? LIMIT 1", (uid,))
         row = cur.fetchone()
-        if not row and uid in ("guest", ""):
-            cur = conn.execute("SELECT * FROM user_email_profiles WHERE user_id = 'krish' LIMIT 1")
-            row = cur.fetchone()
         return dict(row) if row else None
 
 

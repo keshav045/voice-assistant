@@ -59,10 +59,6 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
-      - key: SENDER_EMAIL
-        sync: false
-      - key: SENDER_APP_PASSWORD
-        sync: false
       - key: DEFAULT_TIMEZONE
         value: Asia/Kolkata
       - key: LOG_LEVEL
