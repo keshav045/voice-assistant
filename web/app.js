@@ -60,6 +60,128 @@ function initRealtimeStream() {
 
 const _seenNewsUpdateKeys = new Set();
 let _lastAssistantSpokenAt = 0;
+let _lastUserBubble = { text: "", at: 0 };
+let _chatRequestInFlight = false;
+let _activeStatusStage = "";
+let _activeStatusDetail = "";
+
+function stripClientModelMarkup(text) {
+  if (!text) return "";
+  let s = String(text);
+  s = s.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, " ");
+  s = s.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, " ");
+  s = s.replace(/<function=[^>]*>[\s\S]*?(?:<\/function>|$)/gi, " ");
+  s = s.replace(/<\/?(?:tool_call|function|parameter|think)[^>]*>/gi, " ");
+  s = s.replace(/\btool_call\s+function=[a-zA-Z0-9_]+\b[\s\S]*?(?:\/tool_call|$)/gi, " ");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function keepStatusBubbleAtBottom() {
+  const container = document.getElementById("chat-messages");
+  const statusEl = document.getElementById("realtime-status-bubble");
+  if (container && statusEl && statusEl.parentElement === container) {
+    container.appendChild(statusEl);
+    container.scrollTop = container.scrollHeight;
+  }
+}
+
+function clearRealtimeStatusBubble() {
+  _activeStatusStage = "";
+  _activeStatusDetail = "";
+  const statusEl = document.getElementById("realtime-status-bubble");
+  if (statusEl) statusEl.remove();
+}
+
+function upsertRealtimeStatusBubble(stage, detail = "") {
+  const container = document.getElementById("chat-messages");
+  if (!container) return null;
+
+  const normStage = String(stage || "").toLowerCase().trim();
+  const stageOrder = ["thinking", "retrieving", "generating", "speaking"];
+  if (!stageOrder.includes(normStage)) {
+    if (normStage === "listening" || normStage === "idle" || normStage === "") {
+      clearRealtimeStatusBubble();
+    }
+    return null;
+  }
+
+  const defaultDetails = {
+    thinking: "Thinking about your request...",
+    retrieving: "Retrieving live information...",
+    generating: "Generating answer...",
+    speaking: "Speaking response...",
+  };
+  const stageTitles = {
+    thinking: "Thinking",
+    retrieving: "Retrieving",
+    generating: "Generating Answer",
+    speaking: "Speaking",
+  };
+  const stepLabels = [
+    ["thinking", "Thinking"],
+    ["retrieving", "Retrieving"],
+    ["generating", "Generating"],
+    ["speaking", "Speaking"],
+  ];
+
+  const effDetail = (detail || "").trim() || defaultDetails[normStage] || "Processing...";
+  if (_activeStatusStage === normStage && _activeStatusDetail === effDetail && document.getElementById("realtime-status-bubble")) {
+    keepStatusBubbleAtBottom();
+    return "realtime-status-bubble";
+  }
+  _activeStatusStage = normStage;
+  _activeStatusDetail = effDetail;
+
+  const activeIdx = stageOrder.indexOf(normStage);
+  const stepsHtml = stepLabels.map(([key, label], idx) => {
+    const isCurrent = idx === activeIdx;
+    const isDone = idx < activeIdx;
+    const pillCls = isCurrent
+      ? "bg-primary text-white shadow-xs font-semibold"
+      : isDone
+        ? "bg-emerald-100 text-emerald-800 border border-emerald-200 font-medium"
+        : "bg-surface-container text-on-surface-variant/70";
+    return `<span class="px-2 py-0.5 rounded-full text-[10px] transition-all ${pillCls}">${escapeHtml(label)}</span>`;
+  }).join(`<span class="text-on-surface-variant/40 text-[10px] select-none">&rsaquo;</span>`);
+
+  const iconHtml = normStage === "speaking"
+    ? `<div class="waveform-active flex items-center gap-0.5 h-4 shrink-0" aria-hidden="true">
+         <span class="w-0.5 h-2 rounded-full bg-primary"></span>
+         <span class="w-0.5 h-3 rounded-full bg-primary"></span>
+         <span class="w-0.5 h-4 rounded-full bg-primary"></span>
+         <span class="w-0.5 h-2.5 rounded-full bg-primary"></span>
+       </div>`
+    : `<span class="relative flex h-2.5 w-2.5 shrink-0">
+         <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-60"></span>
+         <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-primary"></span>
+       </span>`;
+
+  let bubble = document.getElementById("realtime-status-bubble");
+  if (!bubble) {
+    bubble = document.createElement("div");
+    bubble.id = "realtime-status-bubble";
+    bubble.className = "flex items-start gap-3 max-w-[85%] self-start";
+    container.appendChild(bubble);
+  }
+
+  bubble.innerHTML = `
+    <div class="w-8 h-8 rounded-full bg-primary/15 border border-primary/25 flex items-center justify-center text-primary text-xs font-bold shrink-0 mt-0.5">
+      AI
+    </div>
+    <div class="flex flex-col gap-2 px-4 py-3 rounded-2xl rounded-tl-sm bg-surface-container-low border border-surface-container shadow-xs min-w-[240px]">
+      <div class="flex items-center gap-2">
+        ${iconHtml}
+        <span class="text-xs font-bold text-on-surface">${escapeHtml(stageTitles[normStage] || "Processing")}</span>
+      </div>
+      <div class="text-xs text-on-surface-variant">${escapeHtml(effDetail)}</div>
+      <div class="flex flex-wrap items-center gap-1 pt-0.5">${stepsHtml}</div>
+      <div class="h-1 w-full rounded-full nexus-stage-bar"></div>
+    </div>
+  `;
+  container.appendChild(bubble);
+  container.scrollTop = container.scrollHeight;
+  return "realtime-status-bubble";
+}
 
 function handleRealtimeUpdateEvent(eventObj) {
   if (!eventObj || !eventObj.type) return;
@@ -67,12 +189,13 @@ function handleRealtimeUpdateEvent(eventObj) {
   if (eventObj.type === "METRICS_UPDATE") {
     updateLiveKitMetricsUI(data);
   } else if (eventObj.type === "AGENT_STATE") {
-    updateRealtimeAgentState(data.state);
+    updateRealtimeAgentState(data.state, data.detail || "");
   } else if (eventObj.type === "NEWS_UPDATE") {
     const items = Array.isArray(data.news_items) ? data.news_items : [];
-    const dedupKey = `${data.topic || "top"}::${data.fetched_at || ""}::${items.length}`;
-    const recentlyRendered = (Date.now() - _lastAssistantSpokenAt) < 2500;
-    if (items.length > 0 && !_seenNewsUpdateKeys.has(dedupKey) && !recentlyRendered) {
+    const dedupKey = `${String(data.topic || "top").toLowerCase().trim()}::${items.length}`;
+    const recentlyRendered = (Date.now() - _lastAssistantSpokenAt) < 15000;
+    const voiceOrChatActive = Boolean(livekitRoom || _chatRequestInFlight);
+    if (items.length > 0 && !_seenNewsUpdateKeys.has(dedupKey) && !recentlyRendered && !voiceOrChatActive) {
       _seenNewsUpdateKeys.add(dedupKey);
       if (data.spoken) {
         appendAssistantBubble(data.spoken, [{ tool: "web_search", args: { query: data.topic || "Live" }, result: data }]);
@@ -88,20 +211,29 @@ function handleRealtimeUpdateEvent(eventObj) {
   }
 }
 
-function updateRealtimeAgentState(state) {
+function updateRealtimeAgentState(state, detail = "") {
   const pill = document.getElementById("realtime-agent-pill");
-  if (!pill || !state) return;
+  if (!state) return;
   const labels = {
     listening: ["Listening", "bg-emerald-100 text-emerald-800 border-emerald-200"],
-    thinking: ["Thinking", "bg-amber-100 text-amber-800 border-amber-200"],
-    speaking: ["Speaking", "bg-primary/15 text-primary border-primary/30"],
+    thinking: ["Thinking...", "bg-amber-100 text-amber-800 border-amber-200"],
+    retrieving: ["Retrieving...", "bg-indigo-100 text-indigo-800 border-indigo-200"],
+    generating: ["Generating...", "bg-violet-100 text-violet-800 border-violet-200"],
+    speaking: ["Speaking...", "bg-primary/15 text-primary border-primary/30"],
     initializing: ["Starting", "bg-surface-container text-on-surface-variant border-surface-container"],
     news_anchor: ["News Anchor", "bg-rose-100 text-rose-800 border-rose-200"],
   };
   const key = String(state).toLowerCase();
   const [text, cls] = labels[key] || [String(state), "bg-surface-container-low text-on-surface-variant border-surface-container"];
-  pill.innerText = text;
-  pill.className = `text-[10px] px-2 py-0.5 rounded-full font-semibold border ${cls}`;
+  if (pill) {
+    pill.innerText = text;
+    pill.className = `text-[10px] px-2 py-0.5 rounded-full font-semibold border ${cls}`;
+  }
+  if (key === "thinking" || key === "retrieving" || key === "generating" || key === "speaking") {
+    upsertRealtimeStatusBubble(key, detail);
+  } else if (key === "listening" || key === "idle") {
+    clearRealtimeStatusBubble();
+  }
 }
 
 function updateLiveKitMetricsUI(data) {
@@ -684,7 +816,21 @@ async function submitChatTurn(textOverride) {
     }
   }
 
-  const thinkingId = appendThinkingBubble();
+  _chatRequestInFlight = true;
+  const initialStage = /\b(score|news|weather|search|lookup|find|medicine|email|inbox|calendar|task|price)\b/i.test(cleanLower)
+    ? ["retrieving", "Retrieving live information..."]
+    : ["thinking", "Thinking about your request..."];
+  const thinkingId = appendThinkingBubble(initialStage[0], initialStage[1]);
+  const retrieveTimer = setTimeout(() => {
+    if (_chatRequestInFlight) {
+      upsertRealtimeStatusBubble("retrieving", "Searching tools & context...");
+    }
+  }, 600);
+  const generateTimer = setTimeout(() => {
+    if (_chatRequestInFlight) {
+      upsertRealtimeStatusBubble("generating", "Generating answer...");
+    }
+  }, 1600);
 
   try {
     const headers = { "Content-Type": "application/json" };
@@ -697,6 +843,9 @@ async function submitChatTurn(textOverride) {
     });
 
     const data = await resp.json();
+    _chatRequestInFlight = false;
+    clearTimeout(retrieveTimer);
+    clearTimeout(generateTimer);
     removeMessage(thinkingId);
 
     // Check if tools yielded a URL to open
@@ -740,6 +889,9 @@ async function submitChatTurn(textOverride) {
     loadHistory();
 
   } catch (err) {
+    _chatRequestInFlight = false;
+    clearTimeout(retrieveTimer);
+    clearTimeout(generateTimer);
     if (pendingWindow && !pendingWindow.closed) {
       pendingWindow.close();
       pendingWindow = null;
@@ -759,6 +911,18 @@ function setSpeakingState(speaking) {
       stopPill.classList.remove("hidden");
     } else {
       stopPill.classList.add("hidden");
+    }
+  }
+  if (!livekitRoom && !_chatRequestInFlight) {
+    if (speaking) {
+      updateRealtimeAgentState("speaking", "Speaking response...");
+    } else {
+      clearRealtimeStatusBubble();
+      const pill = document.getElementById("realtime-agent-pill");
+      if (pill) {
+        pill.innerText = "Ready";
+        pill.className = "text-[10px] px-2 py-0.5 rounded-full font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200";
+      }
     }
   }
 }
@@ -844,10 +1008,37 @@ function appendUserBubble(text) {
     </div>
   `;
   container.appendChild(bubble);
+  keepStatusBubbleAtBottom();
   container.scrollTop = container.scrollHeight;
 }
 
+function _formatToolBadgeLabel(tc) {
+  if (tc.tool === "send_whatsapp_message") {
+    const cName = tc.result?.contact || (tc.args && tc.args.contact_name) || "Contact";
+    return `WhatsApp: ${cName}`;
+  }
+  if (tc.tool === "open_app") {
+    const tgt = tc.result?.target || (tc.args && tc.args.name) || "App";
+    return `Launched: ${tgt}`;
+  }
+  if (tc.tool === "get_live_news") return `Live News: ${tc.args?.topic || tc.result?.topic || "Top"}`;
+  if (tc.tool === "web_search" || tc.tool === "search_web") {
+    const qStr = `${tc.args?.query || tc.result?.query || ""}`.toLowerCase();
+    const isCricket = /\b(cricket|ipl|scorecard|cricinfo|ind\s+vs|vs\s+nz)\b/.test(qStr) || String(tc.result?.spoken || "").includes("Live Cricket Score");
+    return isCricket ? "Live Cricket & Web Search" : "Web Search";
+  }
+  if (tc.tool === "escalation") return "Specialist Escalation";
+  if (tc.tool === "calculator") return "Math Calculator";
+  if (tc.tool === "medical_search") return `Medical: ${tc.result?.medicine_name || tc.args?.medicine_name || "Clinical Info"}`;
+  if (tc.tool === "send_email") return `Email Sent: ${tc.result?.to || tc.args?.to || "Recipient"}`;
+  if (tc.tool === "run_python_code") return "Python Code Runner";
+  if (tc.tool === "get_current_time") return "Current Time";
+  return tc.tool;
+}
+
 function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
+  const cleanText = stripClientModelMarkup(text);
+  clearRealtimeStatusBubble();
   _lastAssistantSpokenAt = Date.now();
   const container = document.getElementById("chat-messages");
   if (!container) return;
@@ -857,43 +1048,35 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
 
   let toolBadgeHtml = "";
   if (toolCalls && toolCalls.length > 0) {
-    const names = toolCalls.map(tc => {
-      if (tc.tool === "send_whatsapp_message") {
-        const cName = tc.result?.contact || (tc.args && tc.args.contact_name) || "Contact";
-        return `WhatsApp: ${cName}`;
+    const uniqueLabels = [];
+    const seenBadge = new Set();
+    for (const tc of toolCalls) {
+      const label = _formatToolBadgeLabel(tc);
+      if (label && !seenBadge.has(label)) {
+        seenBadge.add(label);
+        uniqueLabels.push(label);
       }
-      if (tc.tool === "open_app") {
-        const tgt = tc.result?.target || (tc.args && tc.args.name) || "App";
-        return `Launched: ${tgt}`;
-      }
-      if (tc.tool === "get_live_news") return `Live News: ${tc.args?.topic || tc.result?.topic || "Top"}`;
-      if (tc.tool === "web_search" || tc.tool === "search_web") {
-        const qStr = `${tc.args?.query || tc.result?.query || ""}`.toLowerCase();
-        const isCricket = /\b(cricket|ipl|scorecard|cricinfo|ind\s+vs|vs\s+nz)\b/.test(qStr) || String(tc.result?.spoken || "").includes("Live Cricket Score");
-        return isCricket ? "Live Cricket & Web Search" : "Web Search";
-      }
-      if (tc.tool === "escalation") return "Specialist Escalation";
-      if (tc.tool === "calculator") return "Math Calculator";
-      if (tc.tool === "medical_search") return `Medical: ${tc.result?.medicine_name || tc.args?.medicine_name || "Clinical Info"}`;
-      if (tc.tool === "send_email") return `Email Sent: ${tc.result?.to || tc.args?.to || "Recipient"}`;
-      if (tc.tool === "run_python_code") return "Python Code Runner";
-      if (tc.tool === "get_current_time") return "Current Time";
-      return tc.tool;
-    }).join(", ");
-    toolBadgeHtml = `
-      <div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container text-[11px] text-on-surface-variant font-medium mt-1 w-fit border border-surface-container-high">
-        <span class="material-symbols-outlined text-[14px] text-primary">bolt</span>
-        <span>Called: ${escapeHtml(names)}</span>
-      </div>
-    `;
+    }
+    if (uniqueLabels.length > 0) {
+      toolBadgeHtml = `
+        <div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container text-[11px] text-on-surface-variant font-medium mt-1 w-fit border border-surface-container-high">
+          <span class="material-symbols-outlined text-[14px] text-primary">bolt</span>
+          <span>Called: ${escapeHtml(uniqueLabels.join(", "))}</span>
+        </div>
+      `;
+    }
   }
 
   let richCardHtml = "";
+  const seenSearchCards = new Set();
   if (toolCalls && toolCalls.length > 0) {
     for (const tc of toolCalls) {
       if ((tc.tool === "get_live_news" || tc.tool === "web_search" || tc.tool === "search_web") && tc.result) {
         const newsList = tc.result.news_items || tc.result.results || [];
         if (newsList.length > 0) {
+          const topicKey = `${tc.tool}:${String(tc.args?.query || tc.result.query || tc.result.topic || "live").toLowerCase().trim()}`;
+          if (seenSearchCards.has(topicKey)) continue;
+          seenSearchCards.add(topicKey);
           const cardTitle = tc.tool === "get_live_news"
             ? `Real-Time Updates (${tc.result.topic || tc.args?.query || "Live"})`
             : `Search Results (${tc.args?.query || tc.result.query || "Web"})`;
@@ -1002,15 +1185,21 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
     `;
   }
 
+  const fallbackSpoken = (!cleanText && Array.isArray(toolCalls))
+    ? stripClientModelMarkup((toolCalls.find(tc => tc && tc.result && tc.result.spoken)?.result?.spoken) || "")
+    : "";
+  const displayText = cleanText || fallbackSpoken;
+  if (!displayText && !toolBadgeHtml && !richCardHtml && !actionLinkHtml && !confirmationHtml) {
+    return;
+  }
+
   bubble.innerHTML = `
     <div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center text-white text-xs font-bold shrink-0 mt-0.5 shadow-sm">
       AI
     </div>
     <div class="flex flex-col gap-1">
       <span class="text-[10px] text-on-surface-variant font-medium">Nexus Assistant</span>
-      <div class="px-4 py-3 rounded-2xl rounded-tl-sm bg-surface-container-low text-on-surface text-sm leading-relaxed shadow-sm">
-        ${escapeHtml(text)}
-      </div>
+      ${displayText ? `<div class="px-4 py-3 rounded-2xl rounded-tl-sm bg-surface-container-low text-on-surface text-sm leading-relaxed shadow-sm">${escapeHtml(displayText)}</div>` : ""}
       ${toolBadgeHtml}
       ${richCardHtml}
       ${actionLinkHtml}
@@ -1046,30 +1235,16 @@ async function handleConfirmationDecision(btnEl, approved) {
   }
 }
 
-function appendThinkingBubble() {
-  const container = document.getElementById("chat-messages");
-  if (!container) return null;
-
-  const id = "thinking-" + Math.random().toString(36).substring(2, 7);
-  const bubble = document.createElement("div");
-  bubble.id = id;
-  bubble.className = "flex items-start gap-3 max-w-[85%] self-start";
-  bubble.innerHTML = `
-    <div class="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center text-primary text-xs font-bold shrink-0 mt-0.5">
-      AI
-    </div>
-    <div class="flex items-center gap-2 px-4 py-3 rounded-2xl rounded-tl-sm bg-surface-container-low text-on-surface-variant text-sm">
-      <span class="w-2 h-2 rounded-full bg-primary animate-ping"></span>
-      <span class="text-xs font-medium">Searching & processing...</span>
-    </div>
-  `;
-  container.appendChild(bubble);
-  container.scrollTop = container.scrollHeight;
-  return id;
+function appendThinkingBubble(stage = "thinking", detail = "Thinking about your request...") {
+  return upsertRealtimeStatusBubble(stage, detail);
 }
 
 function removeMessage(id) {
   if (!id) return;
+  if (id === "realtime-status-bubble") {
+    clearRealtimeStatusBubble();
+    return;
+  }
   const el = document.getElementById(id);
   if (el) el.remove();
 }
@@ -1279,7 +1454,11 @@ async function connectLiveKit() {
         const dataPacket = JSON.parse(text);
         if (dataPacket.type === "CHAT_MESSAGE") {
           if (dataPacket.role === "user" && dataPacket.text) {
-            appendUserBubble(dataPacket.text);
+            const normU = String(dataPacket.text).trim();
+            if (!(normU === _lastUserBubble.text && (Date.now() - _lastUserBubble.at) < 2000)) {
+              _lastUserBubble = { text: normU, at: Date.now() };
+              appendUserBubble(normU);
+            }
           } else if (dataPacket.role === "assistant" && dataPacket.text) {
             appendAssistantBubble(dataPacket.text, dataPacket.tool_calls || []);
             loadHistory();
@@ -1292,7 +1471,7 @@ async function connectLiveKit() {
         } else if (dataPacket.type === "METRICS_UPDATE") {
           updateLiveKitMetricsUI(dataPacket);
         } else if (dataPacket.type === "AGENT_STATE") {
-          updateRealtimeAgentState(dataPacket.state);
+          updateRealtimeAgentState(dataPacket.state, dataPacket.detail || "");
         } else if (dataPacket.type === "ESCALATION_EVENT") {
           handleRealtimeUpdateEvent({ type: "ESCALATION_EVENT", data: dataPacket });
         }
@@ -1373,5 +1552,6 @@ function resetLiveKitUI() {
     pill.className = "text-[9px] px-2 py-0.5 rounded-full font-semibold bg-primary/10 text-primary border border-primary/20";
   }
   if (latency) latency.classList.add("hidden");
+  clearRealtimeStatusBubble();
   updateMicUI("idle");
 }

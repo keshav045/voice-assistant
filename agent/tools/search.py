@@ -615,6 +615,14 @@ def is_web_search_query(text: str) -> bool:
 def extract_web_search_query(text: str) -> str:
     """Extract clean search keywords from conversational search prompts while keeping cricket matchups intact."""
     clean = (text or "").strip()
+    if not clean:
+        return clean
+    clean = re.sub(
+        r"^(?:(?:yes|no|actually|sorry|wait|hey|nexus)[,.\s]+)*(?:i(?:'m|\s+am)\s+(?:talking|asking)\s+about|i\s+mean|i\s+meant)\s+",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
     if not clean or is_cricket_score_query(clean):
         return clean
     stripped = re.sub(

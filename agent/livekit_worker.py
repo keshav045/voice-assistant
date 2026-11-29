@@ -288,20 +288,205 @@ async def get_live_news(topic: str = "top", max_results: int = 4) -> str:
         return f"Error fetching live news: {e}"
 
 
+_TOOL_PROGRESS_LABELS: dict[str, str] = {
+    "web_search": "Searching live web & scores...",
+    "get_live_news": "Fetching breaking live news...",
+    "medical_search": "Checking verified medicine database...",
+    "calculator": "Calculating result...",
+    "get_current_time": "Checking current time...",
+    "run_python_code": "Running Python calculation...",
+    "open_app": "Opening application...",
+    "send_whatsapp_message": "Preparing WhatsApp message...",
+    "send_email": "Composing and sending email...",
+    "read_recent_emails": "Reading your recent emails...",
+    "search_emails": "Searching your emails...",
+    "summarize_emails": "Summarizing your emails...",
+    "draft_reply": "Drafting email reply...",
+    "add_task": "Adding task...",
+    "list_tasks": "Checking your tasks...",
+    "complete_task": "Updating task...",
+    "create_event": "Scheduling calendar event...",
+    "list_events": "Checking your calendar...",
+    "find_free_slot": "Finding free calendar slot...",
+    "search_my_docs": "Searching your documents...",
+    "remember": "Saving to memory...",
+    "forget": "Updating memory...",
+    "handoff_to_news_anchor": "Connecting to live news briefing...",
+}
+
+
+async def _emit_agent_progress(state_name: str, detail: str = "") -> None:
+    """Broadcast real-time agent stage updates (thinking, retrieving, generating, speaking) to UI."""
+    try:
+        await _broadcast_client_action("AGENT_STATE", {
+            "state": state_name,
+            "detail": detail,
+        })
+    except Exception:
+        pass
+
+
+def _sanitize_live_search_query(query: str, user_text: str = "") -> str:
+    """Strip hallucinated past years (e.g., 2024/December 2025) from live/today queries when user gave no year."""
+    from datetime import datetime
+    q = re.sub(r"\s+", " ", (query or "").strip())
+    if not q:
+        return q
+    u_low = (user_text or "").lower()
+    if re.search(r"\b20\d{2}\b", u_low):
+        return q
+    current_year = datetime.now().year
+    q_low = q.lower()
+    if any(k in q_low for k in ("today", "live", "latest", "current", "now", "breaking", "recent", "score")):
+        # Remove hallucinated month+past_year or standalone past year (2020..current_year-1)
+        months = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)"
+        past_years = "|".join(str(y) for y in range(2020, current_year))
+        if past_years:
+            q = re.sub(rf"\b{months}\s+(?:{past_years})(?:\s+\d{{1,2}})?\b", "", q, flags=re.IGNORECASE)
+            q = re.sub(rf"\b(?:{past_years})\s+{months}(?:\s+\d{{1,2}})?\b", "", q, flags=re.IGNORECASE)
+            q = re.sub(rf"\b(?:{past_years})\b", str(current_year), q)
+            q = re.sub(r"\s+", " ", q).strip()
+    return q
+
+
+def _tool_signature(item: dict) -> tuple[str, str]:
+    """Build a normalized deduplication signature for recorded turn tools."""
+    import json
+    name = (item.get("tool") or "").strip()
+    args = item.get("args") or {}
+    if name == "web_search":
+        q_norm = re.sub(r"[^a-z0-9\s]", "", str(args.get("query") or "").lower()).strip()
+        q_norm = re.sub(r"\s+", " ", q_norm)
+        return (name, q_norm)
+    if name == "get_live_news":
+        return (name, str(args.get("topic") or "top").lower().strip())
+    if name == "medical_search":
+        return (name, str(args.get("medicine_name") or "").lower().strip())
+    try:
+        return (name, json.dumps(args, sort_keys=True, default=str))
+    except Exception:
+        return (name, str(args))
+
+
+def _record_turn_tool(state: Any, tool_name: str, args: dict, result: dict) -> None:
+    """Append a tool record to state.current_turn_tools while preventing duplicate entries in a turn."""
+    tools_list = getattr(state, "current_turn_tools", None)
+    if tools_list is None:
+        return
+    entry = {"tool": tool_name, "args": args or {}, "result": result or {}}
+    sig = _tool_signature(entry)
+    for idx, existing in enumerate(tools_list):
+        if _tool_signature(existing) == sig:
+            tools_list[idx] = entry
+            return
+    # Avoid repeating near-duplicate web_search entries in a single turn
+    if tool_name == "web_search":
+        new_results = (result or {}).get("results") or []
+        for idx, existing in enumerate(tools_list):
+            if existing.get("tool") == "web_search":
+                # Keep the most informative search entry (non-empty results) or at most 2 distinct queries
+                old_results = (existing.get("result") or {}).get("results") or []
+                if new_results and not old_results:
+                    tools_list[idx] = entry
+                    return
+        ws_count = sum(1 for t in tools_list if t.get("tool") == "web_search")
+        if ws_count >= 2:
+            return
+    tools_list.append(entry)
+
+
+def _dedupe_tool_list(tools_list: list[dict]) -> list[dict]:
+    """Return a clean deduplicated list of tool call records preserving order."""
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for item in tools_list or []:
+        if not isinstance(item, dict):
+            continue
+        sig = _tool_signature(item)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(item)
+    return out
+
+
 async def _execute_live_web_search(query: str, max_results: int = 5) -> dict:
     """Execute live web_search, record it in turn tools, and broadcast UI updates if news/score related."""
+    import time as _time
     state = _get_lk_state()
-    res = await asyncio.to_thread(search.web_search, query=query, max_results=max_results)
-    if not any(t.get("tool") == "web_search" and (t.get("args") or {}).get("query") == query for t in state.current_turn_tools):
-        state.current_turn_tools.append({"tool": "web_search", "args": {"query": query, "max_results": max_results}, "result": res})
-    clean_q = (query or "").strip().lower()
-    if search.is_cricket_score_query(query) or any(k in clean_q for k in ["news", "headline", "breaking", "score", "update"]):
+    user_ref = getattr(state, "last_user_transcript", "") or ""
+    clean_query = _sanitize_live_search_query(query, user_ref)
+    await _emit_agent_progress("retrieving", _TOOL_PROGRESS_LABELS["web_search"])
+    res = await asyncio.to_thread(search.web_search, query=clean_query, max_results=max_results)
+    _record_turn_tool(state, "web_search", {"query": clean_query, "max_results": max_results}, res)
+    setattr(state, "last_search_topic", clean_query)
+    setattr(state, "last_search_ts", _time.monotonic())
+    clean_q = (clean_query or "").strip().lower()
+    if search.is_cricket_score_query(clean_query) or any(k in clean_q for k in ["news", "headline", "breaking", "score", "update"]):
         await _broadcast_client_action("NEWS_UPDATE", {
-            "topic": query,
+            "topic": clean_query,
             "news_items": res.get("results", []),
             "spoken": res.get("spoken", ""),
         })
     return res
+
+
+async def _execute_inline_tool_fallback(inline_calls: list[dict], user_text: str) -> str:
+    """Execute leaked XML/bracketless inline <tool_call> requests and return a clean spoken answer."""
+    from agent.voice import clean_spoken_text
+    state = _get_lk_state()
+    spoken_parts: list[str] = []
+    for call in inline_calls[:2]:
+        t_name = (call.get("tool") or "").strip()
+        t_args = call.get("args") or {}
+        if not t_name:
+            continue
+        label = _TOOL_PROGRESS_LABELS.get(t_name, f"Running {t_name}...")
+        await _emit_agent_progress("retrieving", label)
+        try:
+            if t_name == "web_search":
+                q = str(t_args.get("query") or user_text or "").strip()
+                try:
+                    m_res = int(t_args.get("max_results") or 5)
+                except (TypeError, ValueError):
+                    m_res = 5
+                res = await _execute_live_web_search(query=q, max_results=m_res)
+                txt = clean_spoken_text(str(res.get("spoken") or ""))
+                if txt:
+                    spoken_parts.append(txt)
+            elif t_name == "get_live_news":
+                topic = str(t_args.get("topic") or "top").strip() or "top"
+                res = await asyncio.to_thread(search.get_live_news, topic=topic, max_results=5)
+                _record_turn_tool(state, "get_live_news", {"topic": topic}, res)
+                txt = clean_spoken_text(str(res.get("spoken") or ""))
+                if txt:
+                    spoken_parts.append(txt)
+            elif t_name == "medical_search":
+                med = str(t_args.get("medicine_name") or user_text or "").strip()
+                if med:
+                    res = await asyncio.to_thread(medical.medical_search, medicine_name=med, topic=str(t_args.get("topic") or "all"))
+                    _record_turn_tool(state, "medical_search", {"medicine_name": med}, res)
+                    txt = clean_spoken_text(str(res.get("spoken") or ""))
+                    if txt:
+                        spoken_parts.append(txt)
+            elif t_name == "calculator":
+                expr = str(t_args.get("expression") or "").strip()
+                if expr:
+                    res = await asyncio.to_thread(calc.calculator, expression=expr)
+                    _record_turn_tool(state, "calculator", {"expression": expr}, res)
+                    txt = clean_spoken_text(str(res.get("spoken") or ""))
+                    if txt:
+                        spoken_parts.append(txt)
+            elif t_name == "get_current_time":
+                tz = str(t_args.get("timezone") or "local").strip()
+                res = await asyncio.to_thread(search.get_current_time, timezone=tz)
+                _record_turn_tool(state, "get_current_time", {"timezone": tz}, res)
+                txt = clean_spoken_text(str(res.get("spoken") or ""))
+                if txt:
+                    spoken_parts.append(txt)
+        except Exception as exc:
+            logger.warning(f"Inline tool fallback '{t_name}' failed: {exc}")
+    return " ".join(spoken_parts).strip()
 
 
 @llm.function_tool
@@ -812,14 +997,22 @@ class EscalationSpecialistAgent(Agent):
 
 def _get_voice_instructions() -> str:
     """Return voice-optimized instructions tuned for Nemotron 3 Ultra + tool orchestration."""
+    from datetime import datetime
+    now = datetime.now()
+    today_str = now.strftime("%A, %B %d, %Y")
+    current_year = now.year
     return (
         "You are Nexus AI, a fast, natural voice assistant powered by Nemotron 3 Ultra and LangGraph. "
+        f"Today's date is {today_str} (current year: {current_year}). "
+        f"For any live score, today's match, current news, or recent event query, ALWAYS use {current_year} and NEVER invent past years like 2024 or 2025. "
         "ALWAYS reply in English ONLY in 1 to 2 crisp spoken sentences. "
-        "NEVER use markdown, bullet lists, placeholder brackets like [Your Name], email draft templates, or raw JSON. "
+        "NEVER use markdown, bullet lists, placeholder brackets like [Your Name], email draft templates, raw JSON, "
+        "or XML markup tags like <think>, <tool_call>, <function=...>, or <parameter=...>. "
         "For simple greetings like 'hello', 'hi', or 'thanks', reply warmly in one short sentence WITHOUT calling any tool. "
         "NEVER invent fake or placeholder email recipients like John Doe or recipient@example.com. "
         "If the user wants to send an email without giving a real recipient address and message yet, simply ask who to send it to and what to say without calling send_email. "
         "Always call web_search for ANY user search request, live sports/cricket scores, weather, prices, stocks, or factual lookups, and call get_live_news for breaking news. "
+        "Call web_search at most once or twice per turn, then immediately speak a concise summary of the returned results. "
         "Use calculator for math, medical_search for medicines, open_app for YouTube/apps, send_whatsapp_message for WhatsApp, "
         "send_email for email, get_current_time for time, and run_python_code for Python. "
         "You DO have live internet search via web_search and get_live_news — NEVER say you do not have live data or cannot access real-time information."
@@ -851,8 +1044,7 @@ async def _sync_tool_side_effects(exec_tools: list[dict], user_text: str) -> Non
         t_name = t.get("tool", "")
         t_args = t.get("args") or {}
         t_res = t.get("result") if isinstance(t.get("result"), dict) else {}
-        if not any(existing.get("tool") == t_name and existing.get("args") == t_args for existing in state.current_turn_tools):
-            state.current_turn_tools.append({"tool": t_name, "args": t_args, "result": t_res})
+        _record_turn_tool(state, t_name, t_args, t_res)
         if t_res.get("url"):
             await _broadcast_client_action("OPEN_URL", {
                 "url": t_res["url"],
@@ -911,6 +1103,7 @@ class NexusVoiceAgent(Agent):
     ) -> None:
         """Deterministically prefetch universal web search so live queries always ground via search tool."""
         await super().on_user_turn_completed(turn_ctx, new_message)
+        import time as _time
         state = _get_lk_state()
         state.prefetched_spoken_reply = None
 
@@ -925,6 +1118,11 @@ class NexusVoiceAgent(Agent):
         if not user_text:
             return
 
+        # Clear stale tools from any previous interrupted turn while keeping immediate launch triggers
+        state.current_turn_tools = [t for t in state.current_turn_tools if t.get("tool") == "open_app"]
+        state.last_user_transcript = user_text
+        await _emit_agent_progress("thinking", "Thinking...")
+
         lower = user_text.lower()
         # Do not intercept internal email/docs, explicit app launches, calculator, or time queries
         if any(t.get("tool") == "open_app" for t in state.current_turn_tools):
@@ -935,11 +1133,17 @@ class NexusVoiceAgent(Agent):
             return
         if not search.is_web_search_query(user_text):
             return
-        if any(t.get("tool") == "web_search" for t in state.current_turn_tools):
-            return
 
         try:
             search_q = search.extract_web_search_query(user_text) or user_text
+            # Carry recent search subject forward on vague follow-ups like "Today's match."
+            q_words = re.findall(r"[a-zA-Z0-9]+", search_q.lower())
+            generic_followup = {"today", "todays", "match", "score", "scores", "live", "now", "latest", "current", "update", "news", "what", "about", "it", "the"}
+            last_topic = getattr(state, "last_search_topic", "") or ""
+            last_ts = float(getattr(state, "last_search_ts", 0.0) or 0.0)
+            if last_topic and (_time.monotonic() - last_ts) < 90.0 and q_words and all(w in generic_followup for w in q_words):
+                search_q = f"{last_topic} {search_q}".strip()
+
             res = await _execute_live_web_search(query=search_q, max_results=5)
             spoken_res = clean_spoken_text((res.get("spoken") or "").strip())
             if spoken_res:
@@ -953,11 +1157,14 @@ class NexusVoiceAgent(Agent):
         tools: list[llm.Tool],
         model_settings: Any,
     ):
-        """Stream prefetched search or LangGraph orchestrated response, falling back cleanly on LLM errors."""
+        """Stream prefetched search or LangGraph/LLM output while stripping inline markup and executing leaked XML tool calls."""
+        from agent.voice import extract_inline_tool_calls, strip_model_markup
+
         state = _get_lk_state()
         if state.prefetched_spoken_reply:
             direct_reply = state.prefetched_spoken_reply
             state.prefetched_spoken_reply = None
+            await _emit_agent_progress("generating", "Generating answer...")
             yield direct_reply
             return
 
@@ -973,6 +1180,7 @@ class NexusVoiceAgent(Agent):
                 room_name = state.session_id or (getattr(state.room, "name", "") if state.room else "")
                 lg_sess_id = f"lk-{room_name}" if room_name else f"lk-{state.user_id}"
                 chk = await asyncio.to_thread(get_checkpoint_state, lg_sess_id)
+                await _emit_agent_progress("retrieving", "Retrieving answer...")
                 if chk.get("has_pending_interrupt"):
                     lg_res = await asyncio.to_thread(
                         resume_langgraph_turn,
@@ -993,6 +1201,7 @@ class NexusVoiceAgent(Agent):
                     await _sync_tool_side_effects(lg_res.get("tool_calls_executed", []), user_text)
                     spoken_txt = clean_spoken_text((lg_res.get("spoken") or lg_res.get("reply") or "").strip())
                     if spoken_txt:
+                        await _emit_agent_progress("generating", "Generating answer...")
                         yield spoken_txt
                         return
                 else:
@@ -1011,13 +1220,150 @@ class NexusVoiceAgent(Agent):
             return
 
         emitted_any = False
+        emitted_visible_text = False
+        emitted_generating = False
+        saw_native_tool_calls = False
+        raw_accum = ""
+        pending = ""
+        in_tag_close: Optional[str] = None
+
+        _OPEN_TAGS = [
+            ("<think>", "</think>"),
+            ("<tool_call>", "</tool_call>"),
+            ("<function=", "</function>"),
+            ("<parameter=", "</parameter>"),
+        ]
+
+        def _make_chunk(orig: Any, new_text: str) -> Any:
+            if isinstance(orig, str):
+                return new_text
+            if hasattr(orig, "model_copy") and getattr(orig, "delta", None) is not None:
+                return orig.model_copy(update={"delta": orig.delta.model_copy(update={"content": new_text})})
+            return new_text
+
+        def _drain_safe_text() -> str:
+            nonlocal pending, in_tag_close
+            out_parts: list[str] = []
+            while pending:
+                if in_tag_close is not None:
+                    c_match = re.search(re.escape(in_tag_close), pending, flags=re.IGNORECASE)
+                    if c_match:
+                        pending = pending[c_match.end():]
+                        in_tag_close = None
+                        continue
+                    # Hold until closing marker arrives
+                    break
+
+                # Check for literal inline markup openings (<think>, <tool_call>, <function=, tool_call function=...)
+                low = pending.lower()
+                earliest_idx = -1
+                close_marker: Optional[str] = None
+                for o_tag, c_tag in _OPEN_TAGS:
+                    idx = low.find(o_tag)
+                    if idx != -1 and (earliest_idx == -1 or idx < earliest_idx):
+                        earliest_idx = idx
+                        close_marker = c_tag
+
+                m_bare = re.search(r"\btool_call\s+function=[a-zA-Z0-9_]+\b", pending, flags=re.IGNORECASE)
+                if m_bare and (earliest_idx == -1 or m_bare.start() < earliest_idx):
+                    earliest_idx = m_bare.start()
+                    close_marker = "/tool_call"
+
+                if earliest_idx != -1:
+                    if earliest_idx > 0:
+                        out_parts.append(pending[:earliest_idx])
+                    pending = pending[earliest_idx + 1:] if pending[earliest_idx] == "<" else pending[m_bare.end():]
+                    in_tag_close = close_marker
+                    continue
+
+                # Hold back possible partial tag prefix at end of chunk so split tags never leak
+                m_partial = re.search(r"(?:</?[a-z_=]{0,14}|\btool_(?:c(?:a(?:l(?:l)?)?)?)?(?:\s+f[a-z=]*)?)$", pending, flags=re.IGNORECASE)
+                if m_partial:
+                    safe_end = m_partial.start()
+                    if safe_end > 0:
+                        out_parts.append(pending[:safe_end])
+                        pending = pending[safe_end:]
+                    break
+
+                out_parts.append(pending)
+                pending = ""
+                break
+            return "".join(out_parts)
+
         try:
             async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
-                emitted_any = True
-                yield chunk
+                if isinstance(chunk, str):
+                    raw_accum += chunk
+                    pending += chunk
+                    safe_txt = _drain_safe_text()
+                    if safe_txt:
+                        if not emitted_generating:
+                            emitted_generating = True
+                            await _emit_agent_progress("generating", "Generating answer...")
+                        emitted_any = True
+                        emitted_visible_text = True
+                        yield safe_txt
+                    continue
+
+                delta = getattr(chunk, "delta", None)
+                t_calls = getattr(delta, "tool_calls", None) if delta is not None else None
+                d_content = getattr(delta, "content", None) if delta is not None else None
+
+                if t_calls:
+                    saw_native_tool_calls = True
+                    first_tc = t_calls[0]
+                    tc_name = getattr(first_tc, "name", None) or getattr(getattr(first_tc, "function", None), "name", "") or ""
+                    if tc_name:
+                        await _emit_agent_progress("retrieving", _TOOL_PROGRESS_LABELS.get(tc_name, f"Using {tc_name}..."))
+
+                if d_content:
+                    raw_accum += d_content
+                    pending += d_content
+                    safe_txt = _drain_safe_text()
+                    if safe_txt:
+                        if not emitted_generating:
+                            emitted_generating = True
+                            await _emit_agent_progress("generating", "Generating answer...")
+                        emitted_any = True
+                        emitted_visible_text = True
+                        yield _make_chunk(chunk, safe_txt)
+                    elif t_calls or getattr(chunk, "usage", None):
+                        emitted_any = True
+                        yield _make_chunk(chunk, "")
+                else:
+                    emitted_any = True
+                    yield chunk
+
+            # Flush leftover non-tag buffer cleanly at stream end
+            if pending and in_tag_close is None:
+                tail = strip_model_markup(pending)
+                if tail:
+                    if not emitted_generating and not saw_native_tool_calls:
+                        emitted_generating = True
+                        await _emit_agent_progress("generating", "Generating answer...")
+                    emitted_any = True
+                    emitted_visible_text = True
+                    yield tail
+
+            # Fallback if Nemotron leaked raw XML <tool_call> instead of JSON tool calling
+            if not emitted_visible_text and not saw_native_tool_calls:
+                inline_calls = extract_inline_tool_calls(raw_accum)
+                fallback_spoken = ""
+                if inline_calls:
+                    fallback_spoken = await _execute_inline_tool_fallback(inline_calls, user_text)
+                if not fallback_spoken:
+                    for t in reversed(state.current_turn_tools):
+                        cand = clean_spoken_text(str((t.get("result") or {}).get("spoken") or ""))
+                        if cand:
+                            fallback_spoken = cand
+                            break
+                if fallback_spoken:
+                    await _emit_agent_progress("generating", "Generating answer...")
+                    emitted_any = True
+                    yield fallback_spoken
         except Exception as llm_err:
             logger.error(f"LiveKit default llm_node failed: {llm_err}")
-            if not emitted_any:
+            if not emitted_any and not emitted_visible_text:
                 yield _friendly_llm_error_message(str(llm_err))
 
     @llm.function_tool
@@ -1321,9 +1667,15 @@ async def entrypoint(ctx: JobContext):
     def on_agent_state_changed(ev):
         new_state = str(getattr(ev, "new_state", ""))
         old_state = str(getattr(ev, "old_state", ""))
+        detail_map = {
+            "thinking": "Thinking...",
+            "speaking": "Speaking...",
+            "listening": "Listening...",
+        }
         asyncio.create_task(_broadcast_client_action("AGENT_STATE", {
             "state": new_state,
             "previous_state": old_state,
+            "detail": detail_map.get(new_state.lower(), ""),
             "room": ctx.room.name,
         }))
 
@@ -1338,6 +1690,7 @@ async def entrypoint(ctx: JobContext):
         lk_state.last_user_transcript = in_res.sanitized_text or transcript
         if in_res.passed:
             _maybe_launch_app_from_speech(lk_state.last_user_transcript)
+        asyncio.create_task(_emit_agent_progress("thinking", "Thinking..."))
 
     @session.on("conversation_item_added")
     def on_conversation_item_added(ev):
@@ -1367,11 +1720,19 @@ async def entrypoint(ctx: JobContext):
                 "text": clean_user_text,
             }))
         elif role == "assistant":
-            tools_snapshot = list(lk_state.current_turn_tools)
+            tools_snapshot = _dedupe_tool_list(lk_state.current_turn_tools)
             screened = screen_output(text, tool_calls=tools_snapshot)
-            spoken_text = clean_spoken_text(screened.sanitized_text or text) or text
+            spoken_text = clean_spoken_text(screened.sanitized_text) or clean_spoken_text(text)
+            if not spoken_text:
+                for t in reversed(tools_snapshot):
+                    t_spoken = clean_spoken_text(str((t.get("result") or {}).get("spoken") or ""))
+                    if t_spoken:
+                        spoken_text = t_spoken
+                        break
+            if not spoken_text:
+                return
             _maybe_launch_app_from_assistant_reply(spoken_text)
-            tools_to_send = list(lk_state.current_turn_tools)
+            tools_to_send = _dedupe_tool_list(lk_state.current_turn_tools)
             lk_state.current_turn_tools.clear()
             asyncio.create_task(_broadcast_client_action("CHAT_MESSAGE", {
                 "role": "assistant",

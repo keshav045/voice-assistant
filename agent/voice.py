@@ -35,12 +35,91 @@ DEFAULT_SAMPLERATE = 16000
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 
+def extract_inline_tool_calls(text: str) -> list[dict]:
+    """Parse leaked XML or bracket-stripped <tool_call><function=...> blocks into {tool, args} dicts."""
+    if not text:
+        return []
+    calls: list[dict] = []
+    seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+
+    def _add_call(tool_name: str, args: dict) -> None:
+        name = (tool_name or "").strip()
+        if not name:
+            return
+        sig = (name, tuple(sorted((str(k), str(v)) for k, v in (args or {}).items())))
+        if sig in seen:
+            return
+        seen.add(sig)
+        calls.append({"tool": name, "args": args})
+
+    for tc_inner in re.findall(r"<tool_call>([\s\S]*?)(?:</tool_call>|$)", text, flags=re.IGNORECASE):
+        trimmed = tc_inner.strip()
+        if trimmed.startswith("{") and trimmed.endswith("}"):
+            try:
+                import json as _json
+                obj = _json.loads(trimmed)
+                fn_block = obj.get("function") if isinstance(obj.get("function"), dict) else {}
+                fn_name = obj.get("name") or (fn_block.get("name") if fn_block else None) or (obj.get("function") if isinstance(obj.get("function"), str) else None)
+                fn_args = obj.get("arguments") or obj.get("parameters") or obj.get("args") or fn_block.get("arguments") or {}
+                if isinstance(fn_args, str):
+                    fn_args = _json.loads(fn_args)
+                if fn_name and isinstance(fn_args, dict):
+                    _add_call(str(fn_name), fn_args)
+                    continue
+            except Exception:
+                pass
+        fn_match = re.search(r"<function=([a-zA-Z0-9_]+)>([\s\S]*?)(?:</function>|$)", tc_inner, flags=re.IGNORECASE)
+        if fn_match:
+            fn_name, fn_body = fn_match.group(1), fn_match.group(2)
+            args = {
+                k.strip(): v.strip()
+                for k, v in re.findall(r"<parameter=([a-zA-Z0-9_]+)>([\s\S]*?)(?:</parameter>|$)", fn_body, flags=re.IGNORECASE)
+            }
+            _add_call(fn_name, args)
+
+    for fn_name, fn_body in re.findall(r"<function=([a-zA-Z0-9_]+)>([\s\S]*?)(?:</function>|$)", text, flags=re.IGNORECASE):
+        args = {
+            k.strip(): v.strip()
+            for k, v in re.findall(r"<parameter=([a-zA-Z0-9_]+)>([\s\S]*?)(?:</parameter>|$)", fn_body, flags=re.IGNORECASE)
+        }
+        _add_call(fn_name, args)
+
+    for fn_name, fn_body in re.findall(r"\btool_call\s+function=([a-zA-Z0-9_]+)\s+([\s\S]*?)(?:/function|/tool_call|$)", text, flags=re.IGNORECASE):
+        args = {
+            k.strip(): v.strip()
+            for k, v in re.findall(r"\bparameter=([a-zA-Z0-9_]+)\s+([\s\S]*?)(?=\s+/parameter\b)", fn_body, flags=re.IGNORECASE)
+        }
+        _add_call(fn_name, args)
+
+    return calls
+
+
+def strip_model_markup(text: str) -> str:
+    """Remove leaked model reasoning (<think>) and inline tool-call XML/bracket-stripped tags."""
+    if not text:
+        return ""
+    clean = str(text)
+    clean = re.sub(r"<think>[\s\S]*?</think>", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"<think>[\s\S]*$", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"<tool_call>[\s\S]*?</tool_call>", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"<tool_call>[\s\S]*$", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"<function=[^>]*>[\s\S]*?(?:</function>|$)", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"</?(?:tool_call|function|parameter|think)[^>]*>", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\btool_call\s+function=[a-zA-Z0-9_]+\b[\s\S]*?(?:/tool_call|$)", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\bfunction=[a-zA-Z0-9_]+\s+parameter=[a-zA-Z0-9_]+\b[\s\S]*?(?:/function|$)", " ", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean
+
+
 def clean_spoken_text(text: str) -> str:
     """Clean text for natural speech synthesis by removing markdown and formatting artifacts."""
     if not text:
         return ""
+    clean = strip_model_markup(text)
+    if not clean:
+        return ""
     # Remove markdown headers, bold, italics, links, backticks
-    clean = re.sub(r"#+\s*", "", text)
+    clean = re.sub(r"#+\s*", "", clean)
     clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean)
     clean = re.sub(r"\*([^*]+)\*", r"\1", clean)
     clean = re.sub(r"`([^`]+)`", r"\1", clean)

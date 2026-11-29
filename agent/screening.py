@@ -20,6 +20,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from agent.voice import strip_model_markup
+
 logger = logging.getLogger("nexus.screening")
 
 # Common prompt injection patterns
@@ -169,7 +171,7 @@ def screen_output(
         return ScreeningResult(passed=True, action="allow", sanitized_text="")
 
     flags: List[str] = []
-    sanitized = raw
+    sanitized = strip_model_markup(raw)
 
     # 1. Zero-Markdown Voice Sanitization
     # Strip markdown headers: #, ##, ###

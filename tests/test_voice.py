@@ -23,6 +23,43 @@ def test_clean_spoken_text_empty():
     assert clean_spoken_text(None) == ""
 
 
+def test_strip_model_markup_and_inline_tool_call_extraction():
+    from agent.voice import extract_inline_tool_calls, strip_model_markup
+
+    xml_leak = (
+        "<think>Let me check cricket live score</think>"
+        "<tool_call>\n<function=web_search>\n<parameter=max_results>\n5\n</parameter>\n"
+        "<parameter=query>\nIndia vs New Zealand cricket live score today December 2025\n</parameter>\n"
+        "</function>\n</tool_call>\n"
+    )
+    assert clean_spoken_text(xml_leak) == ""
+    assert strip_model_markup(f"{xml_leak} India scored 246.") == "India scored 246."
+
+    bracket_stripped = (
+        "tool_call function=web_search parameter=max_results 5 /parameter "
+        "parameter=query India vs New Zealand cricket live score today December 2025 /parameter /function /tool_call"
+    )
+    assert clean_spoken_text(bracket_stripped) == ""
+
+    parsed = extract_inline_tool_calls(xml_leak)
+    assert parsed == [{
+        "tool": "web_search",
+        "args": {
+            "max_results": "5",
+            "query": "India vs New Zealand cricket live score today December 2025",
+        },
+    }]
+
+    parsed_bare = extract_inline_tool_calls(bracket_stripped)
+    assert parsed_bare == [{
+        "tool": "web_search",
+        "args": {
+            "max_results": "5",
+            "query": "India vs New Zealand cricket live score today December 2025",
+        },
+    }]
+
+
 def test_transcribe_silent_audio():
     # Silent audio below threshold should return empty string without failing
     silent_audio = np.zeros(DEFAULT_SAMPLERATE, dtype=np.int16)

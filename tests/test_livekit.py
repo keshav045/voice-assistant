@@ -525,3 +525,94 @@ def test_livekit_env_sanitization_strips_whitespace_and_quotes(monkeypatch):
     assert os.environ["LIVEKIT_API_KEY"] == "API12345"
     assert os.environ["LIVEKIT_API_SECRET"] == "sec_abc123"
 
+
+def test_livekit_instructions_date_query_sanitization_and_dedupe():
+    from datetime import datetime
+    from agent.livekit_worker import (
+        LiveKitSessionState,
+        _dedupe_tool_list,
+        _get_voice_instructions,
+        _record_turn_tool,
+        _sanitize_live_search_query,
+    )
+    from agent.tools import search
+
+    instr = _get_voice_instructions()
+    assert str(datetime.now().year) in instr
+    assert "<tool_call>" in instr
+
+    # Strip hallucinated past years when user asks for today's live score
+    cleaned = _sanitize_live_search_query(
+        "India vs New Zealand cricket live score today December 2025",
+        "Today's match.",
+    )
+    assert "2025" not in cleaned
+    assert "december" not in cleaned.lower()
+
+    # Keep explicit past year if user asked for it
+    kept = _sanitize_live_search_query("2024 Olympics medal tally", "Show me 2024 Olympics medal tally")
+    assert "2024" in kept
+
+    assert search.extract_web_search_query("No. I am talking about India versus New Zealand score.") == "India versus New Zealand score."
+
+    state = LiveKitSessionState(user_id="guest")
+    sample = {"spoken": "New Zealand 133/3 vs India 246/10", "results": [{"title": "NZ vs IND"}]}
+    _record_turn_tool(state, "web_search", {"query": "India vs New Zealand score"}, sample)
+    _record_turn_tool(state, "web_search", {"query": "india vs new zealand score!"}, sample)
+    _record_turn_tool(state, "web_search", {"query": "India vs NZ today"}, sample)
+    _record_turn_tool(state, "web_search", {"query": "India vs NZ 2024"}, sample)
+    assert len(state.current_turn_tools) == 2
+    assert len(_dedupe_tool_list(state.current_turn_tools + state.current_turn_tools)) == 2
+
+
+@pytest.mark.asyncio
+async def test_livekit_llm_node_executes_inline_xml_tool_call_and_emits_states(monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from livekit.agents import Agent
+    from agent.livekit_worker import LiveKitSessionState, NexusVoiceAgent, _LK_STATE
+
+    monkeypatch.setenv("USE_LANGGRAPH_VOICE", "false")
+    state = LiveKitSessionState(user_id="guest", last_user_transcript="Today's match.")
+    tok = _LK_STATE.set(state)
+    broadcasted = []
+
+    async def fake_broadcast(action_type, data):
+        broadcasted.append((action_type, data))
+
+    try:
+        agent = NexusVoiceAgent()
+
+        async def fake_xml_leak_llm(*args, **kwargs):
+            for part in [
+                "<think>Checking scores</think>",
+                "<tool_call>\n<function=web_search>\n<parameter=max_results>\n5\n</parameter>\n",
+                "<parameter=query>\nIndia vs New Zealand cricket live score today December 2025\n</parameter>\n</function>\n</tool_call>",
+            ]:
+                yield part
+
+        fake_search_res = {
+            "success": True,
+            "query": "India vs New Zealand cricket live score today",
+            "spoken": "Live Cricket Score: New Zealand 133 for 3 and 356 for 10 against India 246 for 10.",
+            "results": [{"title": "New Zealand 133/3 & 356/10 * v India 246/10", "source": "https://cricinfo.com"}],
+        }
+
+        with (
+            patch("agent.livekit_worker._broadcast_client_action", side_effect=fake_broadcast),
+            patch("agent.tools.search.web_search", return_value=fake_search_res) as mock_ws,
+            patch.object(Agent.default, "llm_node", side_effect=fake_xml_leak_llm),
+        ):
+            chunks = [c async for c in agent.llm_node(chat_ctx=MagicMock(), tools=[], model_settings={})]
+
+        joined = " ".join(str(c) for c in chunks)
+        assert "tool_call" not in joined.lower()
+        assert "New Zealand 133 for 3" in joined
+        assert mock_ws.call_count == 1
+        assert "2025" not in mock_ws.call_args.kwargs["query"]
+        states = [d.get("state") for typ, d in broadcasted if typ == "AGENT_STATE"]
+        assert "retrieving" in states
+        assert "generating" in states
+    finally:
+        _LK_STATE.reset(tok)
+
+
