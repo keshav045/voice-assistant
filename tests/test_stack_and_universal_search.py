@@ -415,3 +415,23 @@ def test_livekit_backend_publish_url_resolution(monkeypatch):
 
     monkeypatch.setenv("BACKEND_URL", "https://nexus-voice.onrender.com/")
     assert _resolve_backend_publish_url() == "https://nexus-voice.onrender.com/api/updates/publish"
+
+
+def test_openrouter_includes_nvidia_nim_failover_when_nvidia_key_present(monkeypatch):
+    from livekit.agents import llm as lk_llm
+    from agent.llm_config import resolve_llm_config
+    from agent.livekit_worker import _build_resilient_engines
+    from unittest.mock import MagicMock
+
+    for k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "FALLBACK_LLM_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-123")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-key-456")
+
+    cfg = resolve_llm_config()
+    assert cfg["provider"] == "openrouter"
+    assert cfg["nvidia_api_key"] == "nvapi-test-key-456"
+
+    _, llm_eng, _ = _build_resilient_engines(vad_detector=MagicMock())
+    assert isinstance(llm_eng, lk_llm.FallbackAdapter)

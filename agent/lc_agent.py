@@ -81,19 +81,36 @@ def get_model(custom_llm: Optional[Any] = None, streaming: bool = False) -> Any:
         llm_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
 
     bound_primary = ChatOpenAI(**llm_kwargs).bind_tools(LANGGRAPH_TOOLS)
+    fallbacks = []
+    nvidia_fb_key = cfg.get("nvidia_api_key", "")
+    if cfg["provider"] != "nvidia_nim" and nvidia_fb_key:
+        fallbacks.append(
+            ChatOpenAI(
+                model="nvidia/nemotron-3-ultra-550b-a55b",
+                base_url="https://integrate.api.nvidia.com/v1",
+                api_key=nvidia_fb_key,
+                temperature=0.2,
+                timeout=35.0,
+                max_retries=1,
+                streaming=streaming,
+            ).bind_tools(LANGGRAPH_TOOLS)
+        )
     openai_fb_key = cfg.get("openai_api_key", "")
     if cfg["provider"] != "openai" and openai_fb_key:
         fb_model = os.environ.get("OPENAI_FALLBACK_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-        fb_llm = ChatOpenAI(
-            model=fb_model,
-            base_url="https://api.openai.com/v1",
-            api_key=openai_fb_key,
-            temperature=0.2,
-            timeout=35.0,
-            max_retries=1,
-            streaming=streaming,
-        ).bind_tools(LANGGRAPH_TOOLS)
-        return bound_primary.with_fallbacks([fb_llm])
+        fallbacks.append(
+            ChatOpenAI(
+                model=fb_model,
+                base_url="https://api.openai.com/v1",
+                api_key=openai_fb_key,
+                temperature=0.2,
+                timeout=35.0,
+                max_retries=1,
+                streaming=streaming,
+            ).bind_tools(LANGGRAPH_TOOLS)
+        )
+    if fallbacks:
+        return bound_primary.with_fallbacks(fallbacks)
     return bound_primary
 
 

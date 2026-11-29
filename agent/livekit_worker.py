@@ -1003,6 +1003,7 @@ class NexusVoiceAgent(Agent):
 
         has_distinct_fallback = bool(
             os.environ.get("FALLBACK_LLM_MODEL", "").strip()
+            or (llm_cfg.get("provider") != "nvidia_nim" and llm_cfg.get("nvidia_api_key"))
             or (llm_cfg.get("provider") != "openai" and llm_cfg.get("openai_api_key"))
         )
         if lg_error_text and not has_distinct_fallback and ("429" in lg_error_text or "rate limit" in lg_error_text.lower()):
@@ -1121,7 +1122,18 @@ def _build_resilient_engines(vad_detector: silero.VAD) -> tuple[Any, Any, Any]:
     llm_candidates = [primary_llm]
     if fallback_model and fallback_model != llm_model:
         llm_candidates.append(openai.LLM(**{**llm_kwargs, "model": fallback_model}))
-    elif llm_cfg["provider"] != "openai" and openai_api_key:
+    nvidia_fb_key = llm_cfg.get("nvidia_api_key", "")
+    if llm_cfg["provider"] != "nvidia_nim" and nvidia_fb_key:
+        llm_candidates.append(
+            openai.LLM(
+                model="nvidia/nemotron-3-ultra-550b-a55b",
+                base_url="https://integrate.api.nvidia.com/v1",
+                api_key=nvidia_fb_key,
+                temperature=0.2,
+                max_completion_tokens=300,
+            )
+        )
+    if llm_cfg["provider"] != "openai" and openai_api_key:
         fb_oai_model = os.environ.get("OPENAI_FALLBACK_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
         llm_candidates.append(openai.LLM(model=fb_oai_model, api_key=openai_api_key, temperature=0.2, max_completion_tokens=300))
 

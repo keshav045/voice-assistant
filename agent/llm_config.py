@@ -130,6 +130,7 @@ def resolve_llm_config() -> Dict[str, Any]:
         "model": model,
         "api_key": api_key,
         "openai_api_key": real_openai_key,
+        "nvidia_api_key": ("" if _is_placeholder_key(nvidia_key) else nvidia_key) or (openai_key if openai_key.startswith("nvapi-") else ""),
         "configured": bool(api_key),
         "default_headers": default_headers,
     }
