@@ -355,4 +355,36 @@ class TestSendEmailOffline:
         assert "Hello Krish" not in comp["body"]
         assert "Hello Keshav" not in comp["body"]
 
+    def test_gmail_oauth_401_forces_token_refresh_and_retries(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.tools import email as email_mod
+        from db.models import db_save_user_oauth, db_delete_user_oauth
+
+        uid = "usr_oauth_retry_test"
+        future_exp = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        db_save_user_oauth(
+            user_id=uid,
+            email="user1@gmail.com",
+            access_token="stale_access_tok",
+            refresh_token="ref_tok_123",
+            token_expiry=future_exp,
+        )
+        try:
+            with patch.dict(os.environ, {"GOOGLE_CLIENT_ID": "cid.apps.googleusercontent.com", "GOOGLE_CLIENT_SECRET": "csec"}, clear=False):
+                # Without force_refresh, cached unexpired token is returned
+                tok_cached, em = email_mod._get_fresh_google_access_token(user_id=uid, force_refresh=False)
+                assert tok_cached == "stale_access_tok"
+                assert em == "user1@gmail.com"
+
+                # On 401 retry with force_refresh=True, OAuth refresh endpoint is called
+                fake_token_resp = MagicMock(status_code=200)
+                fake_token_resp.json.return_value = {"access_token": "fresh_access_tok", "expires_in": 3600}
+                with patch("httpx.post", return_value=fake_token_resp) as mock_post:
+                    tok_new, _ = email_mod._get_fresh_google_access_token(user_id=uid, force_refresh=True)
+                mock_post.assert_called_once()
+                assert tok_new == "fresh_access_tok"
+        finally:
+            db_delete_user_oauth(user_id=uid)
+
+
 

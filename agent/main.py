@@ -1579,13 +1579,39 @@ def auth_logout(authorization: Optional[str] = Header(None)):
 
 
 # --- Google OAuth (Connect Gmail) Endpoints ---
+def _is_google_placeholder(val: str) -> bool:
+    """Return True if a credential value is empty or an untouched .env.example template placeholder."""
+    clean = (val or "").strip().strip('"').strip("'").strip()
+    low = clean.lower()
+    if not clean:
+        return True
+    if low.startswith("your-") or "your-client-" in low:
+        return True
+    return low in {"placeholder", "changeme", "none", "null"}
+
+
+def _google_oauth_configured() -> Tuple[bool, str, str]:
+    """Resolve (configured, client_id, client_secret) after loading .env and rejecting template placeholders."""
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(override=False)
+        except Exception:
+            pass
+    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip().strip('"').strip("'").strip()
+    client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip().strip('"').strip("'").strip()
+    configured = not _is_google_placeholder(client_id) and not _is_google_placeholder(client_secret)
+    return configured, client_id, client_secret
+
+
 def _resolve_google_redirect_uri(request: Request) -> str:
     """Resolve the OAuth redirect URI from environment or automatically from incoming request host."""
     env_uri = os.environ.get("GOOGLE_REDIRECT_URI", "").strip()
-    if env_uri:
-        return env_uri
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost:8000"
-    proto = request.headers.get("x-forwarded-proto") or ("https" if "vercel" in host or not host.startswith("localhost") else "http")
+    proto = request.headers.get("x-forwarded-proto") or ("https" if "vercel" in host or "onrender" in host or not host.startswith(("localhost", "127.0.0.1")) else "http")
+    is_local_host = host.startswith(("localhost", "127.0.0.1"))
+    if env_uri and (is_local_host or ("localhost" not in env_uri and "127.0.0.1" not in env_uri)):
+        return env_uri
     return f"{proto}://{host}/api/auth/google/callback"
 
 
@@ -1595,19 +1621,13 @@ def get_google_auth_url(request: Request, authorization: Optional[str] = Header(
     user = get_current_user_optional(authorization)
     user_id = user["id"] if user else "guest"
 
-    try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except Exception:
-        pass
-
-    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    oauth_ok, client_id, _ = _google_oauth_configured()
     redirect_uri = _resolve_google_redirect_uri(request)
 
-    if not client_id:
+    if not oauth_ok:
         return {
             "configured": False,
-            "message": "Google OAuth is not configured yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .env.",
+            "message": "Google OAuth is not configured yet. Replace GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET placeholders in .env with real Google Cloud OAuth credentials.",
         }
 
     scopes = [
@@ -1640,8 +1660,9 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
         err_msg = html.escape(error or "Authorization code not provided by Google.")
         return HTMLResponse(f"<html><body><h3>Google connection cancelled or failed: {err_msg}</h3><script>setTimeout(() => window.close(), 3000);</script></body></html>")
 
-    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
-    client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+    oauth_ok, client_id, client_secret = _google_oauth_configured()
+    if not oauth_ok:
+        return HTMLResponse("<html><body><h3>Google OAuth credentials are missing or still set to placeholders in .env.</h3></body></html>")
     redirect_uri = _resolve_google_redirect_uri(request)
 
     user_id = "guest"
@@ -1695,9 +1716,12 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
         from db.models import (
             db_save_user_oauth,
             db_get_or_create_google_user,
+            db_get_user_by_id,
             db_create_session_token,
         )
-        logged_in_user = db_get_or_create_google_user(email=user_email, name=user_name)
+        logged_in_user = db_get_user_by_id(user_id) if user_id and user_id != "guest" else None
+        if not logged_in_user:
+            logged_in_user = db_get_or_create_google_user(email=user_email, name=user_name)
         eff_user_id = logged_in_user["id"]
         auth_token = db_create_session_token(user_id=eff_user_id)
 
@@ -1751,9 +1775,9 @@ def google_auth_status(authorization: Optional[str] = Header(None)):
     user_id = user["id"] if user else "guest"
     from db.models import db_get_user_oauth
     record = db_get_user_oauth(user_id=user_id, provider="google")
-    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    oauth_ok, _, _ = _google_oauth_configured()
     return {
-        "oauth_configured": bool(client_id),
+        "oauth_configured": oauth_ok,
         "connected": bool(record and (record.get("refresh_token") or record.get("access_token"))),
         "email": record.get("email") if record else None,
     }

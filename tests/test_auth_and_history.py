@@ -225,3 +225,27 @@ def test_google_oauth_endpoints():
     assert deleted is True
     assert db_get_user_oauth(uid) is None
 
+
+def test_google_oauth_placeholder_rejection_and_valid_url(monkeypatch):
+    from fastapi.testclient import TestClient
+    from agent.main import app
+
+    client = TestClient(app)
+
+    # Placeholder values from .env.example must report configured=False
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "your-client-id.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "your-client-secret")
+    url_res = client.get("/api/auth/google/url").json()
+    status_res = client.get("/api/auth/google/status").json()
+    assert url_res["configured"] is False
+    assert status_res["oauth_configured"] is False
+
+    # Valid credentials generate Google consent URL with gmail.send & gmail.readonly scopes
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "123456789-abc.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "GOCSPX-valid-test-secret")
+    url_res2 = client.get("/api/auth/google/url").json()
+    assert url_res2["configured"] is True
+    assert "gmail.send" in url_res2["url"]
+    assert "gmail.readonly" in url_res2["url"]
+
+

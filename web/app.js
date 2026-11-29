@@ -282,20 +282,21 @@ function updateAuthUI(user, googleConnected = false, googleEmail = "") {
   const displayEmail = document.getElementById("user-display-email");
   const avatarInitial = document.getElementById("user-avatar-initial");
   const googleBadge = document.getElementById("user-google-badge");
+  const connectGmailBtn = document.getElementById("connect-gmail-btn");
 
   if (user) {
     if (loggedOutCard) loggedOutCard.classList.add("hidden");
     if (loggedInCard) loggedInCard.classList.remove("hidden");
     const nameStr = user.username || (googleEmail ? googleEmail.split("@")[0] : "User");
     if (displayName) displayName.innerText = nameStr;
-    if (displayEmail) displayEmail.innerText = googleEmail || user.email || "";
+    if (displayEmail) displayEmail.innerText = googleEmail || user.email || "Gmail not linked yet";
     if (avatarInitial) avatarInitial.innerText = (nameStr || "U")[0].toUpperCase();
+    const isGoogleLinked = Boolean(googleConnected || googleEmail);
     if (googleBadge) {
-      if (googleConnected || googleEmail) {
-        googleBadge.classList.remove("hidden");
-      } else {
-        googleBadge.classList.add("hidden");
-      }
+      googleBadge.classList.toggle("hidden", !isGoogleLinked);
+    }
+    if (connectGmailBtn) {
+      connectGmailBtn.classList.toggle("hidden", isGoogleLinked);
     }
   } else {
     if (loggedOutCard) loggedOutCard.classList.remove("hidden");
@@ -1288,7 +1289,7 @@ async function connectGmailAccount() {
     });
     const data = await res.json();
     if (!data.configured) {
-      alert("Google OAuth 2.0 Credentials Setup:\n\nTo enable production 1-click Google sign-in:\n1. Open Google Cloud Console (console.cloud.google.com)\n2. Create an OAuth 2.0 Client ID (Web Application)\n3. Set Redirect URI: http://localhost:8000/api/auth/google/callback\n4. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to your .env file.\n\n(In the meantime, the assistant will seamlessly use the fallback Gmail SMTP configured in .env!)");
+      alert("Google OAuth 2.0 Credentials Setup:\n\nTo let every logged-in user send and read emails from their own Gmail account:\n1. Open Google Cloud Console (console.cloud.google.com) and enable the Gmail API.\n2. Under APIs & Services > Credentials, create an OAuth 2.0 Client ID (Web Application).\n3. Add Authorized Redirect URI: http://localhost:8000/api/auth/google/callback\n4. Replace the placeholder GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET values in .env and restart the server.");
       return;
     }
     // Open Google OAuth consent popup
@@ -1334,6 +1335,7 @@ window.addEventListener("message", (event) => {
     }
     closeAuthModal();
     checkAuthStatus();
+    checkGmailStatus();
     loadHistory();
   }
 });

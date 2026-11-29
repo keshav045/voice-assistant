@@ -442,7 +442,10 @@ def _send_gmail_api(to_email: str, subject: str, body: str, access_token: str, s
         return {"success": False, "error": str(e), "spoken": f"Gmail delivery failed: {e}"}
 
 
-def _get_fresh_google_access_token(user_id: Optional[str] = None) -> Optional[Tuple[str, str]]:
+def _get_fresh_google_access_token(
+    user_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Optional[Tuple[str, str]]:
     """Retrieve fresh Google access token using stored refresh token.
     Returns (access_token, user_email) or None.
     """
@@ -473,9 +476,9 @@ def _get_fresh_google_access_token(user_id: Optional[str] = None) -> Optional[Tu
         except Exception:
             pass
 
-    # If cached token expiry is known and still valid (>60s left), skip refresh network call
+    # If cached token expiry is known and still valid (>60s left), skip refresh unless forced by 401
     token_expiry = record.get("token_expiry")
-    if current_token and token_expiry:
+    if not force_refresh and current_token and token_expiry:
         try:
             exp_dt = datetime.fromisoformat(str(token_expiry).replace("Z", "+00:00"))
             if exp_dt.tzinfo is None:
@@ -549,9 +552,9 @@ def _send_smtp(
             "success": False,
             "error": "SMTP not configured",
             "spoken": (
-                "Email is not configured yet. Please configure your email and 16-character "
-                "Gmail App Password in the sidebar Sender Profile (or set SENDER_EMAIL and "
-                "SENDER_APP_PASSWORD in your dot-env file)."
+                "Your Gmail account is not configured or connected yet. Please click "
+                "Continue with Google or Connect Gmail in the sidebar so I can send emails "
+                "directly from your own Gmail account."
             ),
         }
 
@@ -739,8 +742,8 @@ def send_email(
             # Attempt one token refresh on 401 Unauthorized / Token expired
             err_str = str(res.get("error", "")).lower()
             if "401" in err_str or "invalid credentials" in err_str or "unauthorized" in err_str:
-                logger.info("Attempting re-refresh for 401 error from Gmail API...")
-                refreshed = _get_fresh_google_access_token(user_id=effective_user_id)
+                logger.info("Attempting forced re-refresh for 401 error from Gmail API...")
+                refreshed = _get_fresh_google_access_token(user_id=effective_user_id, force_refresh=True)
                 if refreshed:
                     new_tok, new_sender = refreshed
                     retry_res = _send_gmail_api(to_email=to_em, subject=subj, body=bdy, access_token=new_tok, sender_email=new_sender)
@@ -954,6 +957,11 @@ def search_email(query: str = "", max_results: Optional[int] = None, user_id: Op
         if token_info:
             access_tok, user_email = token_info
             gmail_res = _fetch_gmail_messages(access_tok, query=query, max_results=limit)
+            if not gmail_res.get("success") and gmail_res.get("auth_error"):
+                refreshed = _get_fresh_google_access_token(user_id=user_id, force_refresh=True)
+                if refreshed:
+                    access_tok, user_email = refreshed
+                    gmail_res = _fetch_gmail_messages(access_tok, query=query, max_results=limit)
             if not gmail_res.get("success"):
                 return {
                     "success": False,
