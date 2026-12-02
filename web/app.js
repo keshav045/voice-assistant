@@ -65,6 +65,45 @@ let _chatRequestInFlight = false;
 let _activeStatusStage = "";
 let _activeStatusDetail = "";
 
+async function fetchJsonWithRetry(url, fetchOptions = {}, retryOptions = {}) {
+  const maxRetries = Number.isInteger(retryOptions.maxRetries) ? retryOptions.maxRetries : 2;
+  const retryDelayMs = retryOptions.retryDelayMs || 2500;
+  const onRetry = typeof retryOptions.onRetry === "function" ? retryOptions.onRetry : null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await fetch(url, fetchOptions);
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    const rawText = await res.text();
+    const trimmed = (rawText || "").trim();
+    const looksHtml = trimmed.startsWith("<") || contentType.includes("text/html");
+    const transientStatus = [502, 503, 504].includes(res.status);
+
+    if ((transientStatus || looksHtml) && attempt < maxRetries) {
+      if (onRetry) onRetry(attempt + 1, maxRetries, res.status);
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+      continue;
+    }
+
+    if (looksHtml || !trimmed) {
+      throw new Error(
+        `Server is waking up or restarting (HTTP ${res.status || "unavailable"}). Please wait a few seconds and try again.`
+      );
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (jsonErr) {
+      throw new Error(`Invalid server response (HTTP ${res.status}): ${trimmed.slice(0, 80)}`);
+    }
+
+    if (!res.ok && (!parsed || typeof parsed !== "object" || parsed.success === undefined)) {
+      throw new Error(parsed?.detail || parsed?.error || parsed?.message || `Server returned HTTP ${res.status}`);
+    }
+    return parsed;
+  }
+}
+
 function stripClientModelMarkup(text) {
   if (!text) return "";
   let s = String(text);
@@ -837,13 +876,19 @@ async function submitChatTurn(textOverride) {
     const headers = { "Content-Type": "application/json" };
     if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
 
-    const resp = await fetch("/api/chat", {
-      method: "POST",
-      headers: headers,
-      body: JSON.stringify({ message: userText, session_id: currentSessionId })
-    });
-
-    const data = await resp.json();
+    const data = await fetchJsonWithRetry(
+      "/api/chat",
+      {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify({ message: userText, session_id: currentSessionId })
+      },
+      {
+        maxRetries: 1,
+        retryDelayMs: 2500,
+        onRetry: () => upsertRealtimeStatusBubble("thinking", "Waking server and retrying request..."),
+      }
+    );
     _chatRequestInFlight = false;
     clearTimeout(retrieveTimer);
     clearTimeout(generateTimer);
@@ -1348,8 +1393,7 @@ let isLiveKitConnecting = false;
 
 async function checkLiveKitStatus() {
   try {
-    const res = await fetch("/api/livekit/status");
-    const data = await res.json();
+    const data = await fetchJsonWithRetry("/api/livekit/status", {}, { maxRetries: 1, retryDelayMs: 2000 });
     const pill = document.getElementById("livekit-status-pill");
     if (pill) {
       if (data.configured) {
@@ -1397,13 +1441,20 @@ async function connectLiveKit() {
 
     // 1. Fetch room token for a fresh WebRTC room linked to the active chat session
     const lkRoomName = "voice-" + currentSessionId + "-" + Math.random().toString(36).substring(2, 6);
-    const res = await fetch(
+    const data = await fetchJsonWithRetry(
       `/api/livekit/token?room=${encodeURIComponent(lkRoomName)}&session_id=${encodeURIComponent(currentSessionId)}`,
       {
         headers: authToken ? { "Authorization": `Bearer ${authToken}` } : {},
+      },
+      {
+        maxRetries: 2,
+        retryDelayMs: 2500,
+        onRetry: () => {
+          if (btnLabel) btnLabel.innerText = "Waking server...";
+          if (pill) pill.innerText = "Waking...";
+        },
       }
     );
-    const data = await res.json();
 
     if (!data.success) {
       alert("LiveKit WebRTC Configuration Required:\n\n" + (data.message || "Please configure LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET in your .env file.\n\nThen start the LiveKit Agent worker with:\npython run_livekit.py dev"));

@@ -73,6 +73,23 @@ async def test_hitl_confirmation_stages_before_mutation_and_resumes():
     assert "cancel" in cancel_turn["spoken_reply"].lower()
     assert len(db_list_calendar_events(user_id=uid)) == before_count
 
+    # Email send must also stage HITL confirmation without calling email delivery prematurely
+    sess_mail = f"sess-mail-{uuid.uuid4().hex[:6]}"
+    with patch("agent.tools.email.send_email") as mock_send:
+        em_res, em_req = await _stage_or_execute_tool(
+            "send_email",
+            {"to": "friend@example.com", "description": "Hello friend"},
+            sess_mail,
+            uid,
+            "send an email to friend@example.com saying Hello friend",
+        )
+        assert em_req is True
+        assert em_res["pending_confirmation"] is True
+        mock_send.assert_not_called()
+
+    cancel_mail = await process_user_turn("no, cancel that", session_id=sess_mail, user_id=uid)
+    assert "cancel" in cancel_mail["spoken_reply"].lower()
+
 
 def test_oauth_isolation_and_no_cross_user_wipe():
     """Anonymous requests must never inherit guest OAuth, and user logout/disconnect must not wipe other users."""

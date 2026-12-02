@@ -438,7 +438,38 @@ async def _stage_or_execute_tool(
     if t_name in {"open_app", "send_whatsapp_message"} and _CLIENT_HANDLES_URLS.get(False):
         exec_args["launch_browser"] = False
 
-    # Pre-mutation Human-In-The-Loop Confirmation Gating (create_event, delete_task)
+    # Pre-mutation Human-In-The-Loop Confirmation Gating (send_email, create_event, delete_task)
+    if t_name == "send_email":
+        from agent.tools.email import normalize_spoken_email
+        raw_to = str(exec_args.get("to") or "").strip()
+        desc = str(exec_args.get("description") or "").strip()
+        subj = str(exec_args.get("subject") or "").strip()
+        body = str(exec_args.get("body") or "").strip()
+        clean_to = normalize_spoken_email(raw_to) if raw_to else ""
+        if not clean_to or "@" not in clean_to:
+            return {"success": False, "error": "Recipient email required.", "spoken": "Please provide a valid recipient email address."}, False
+        if not desc and not (subj and body):
+            return {"success": False, "error": "Email description required.", "spoken": "Please describe what you want to say in the email."}, False
+        exec_args["to"] = clean_to
+        clean_exec = _filter_handler_kwargs(handler, exec_args)
+        read_back = format_read_back("send_email", clean_exec)
+        await asyncio.to_thread(
+            redis_set_confirmation,
+            session_id,
+            {
+                "tool": "send_email",
+                "args": clean_exec,
+                "user_id": effective_user_id,
+                "question": read_back,
+            },
+        )
+        return {
+            "success": True,
+            "pending_confirmation": True,
+            "to": clean_to,
+            "spoken": read_back,
+        }, True
+
     if t_name == "create_event":
         title = exec_args.get("title") or "Meeting"
         start_val = exec_args.get("start") or ""
@@ -943,7 +974,12 @@ async def _run_openai_tool_loop(
     """Run unified multi-step OpenAI-compatible (Nemotron 3 Ultra) tool-calling loop with confirmation staging."""
     client = _get_async_openai_client(api_key or "missing-api-key", base_url, default_headers=default_headers)
     history = get_messages_for_prompt(session_id)
-    sys_prompt = SYSTEM_PROMPT
+    now_local = datetime.now()
+    sys_prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"Today's date is {now_local.strftime('%A, %B %d, %Y')} (year {now_local.year}). "
+        f"Always use {now_local.year} for live/current queries and never invent past years like 2024 or 2025."
+    )
     facts = await asyncio.to_thread(db_list_facts, None, effective_user_id)
     if facts:
         facts_summary = "\n".join(f"- {f['fact']}" for f in facts[:10])
@@ -1391,8 +1427,10 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
                     if match_em:
                         to_cand = match_em.group(0)
                         em_args = {"to": to_cand, "description": clean_text, "user_id": effective_user_id, "sender_name": _get_active_user_name(effective_user_id)}
-                        res, _ = await _stage_or_execute_tool("send_email", em_args, session_id, effective_user_id, clean_text)
+                        res, em_req_c = await _stage_or_execute_tool("send_email", em_args, session_id, effective_user_id, clean_text)
                         executed_tools.append({"tool": "send_email", "args": em_args, "result": res})
+                        if em_req_c:
+                            requires_confirmation_flag = True
                         spoken = res.get("spoken") or "Processed your email request."
                     else:
                         spoken = "Who would you like me to email, and what is their email address?"

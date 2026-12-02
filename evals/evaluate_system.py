@@ -244,10 +244,14 @@ def evaluate_application() -> Dict[str, Any]:
     lk_secret = os.environ.get("LIVEKIT_API_SECRET", "").strip()
     livekit_configured = bool(lk_url and lk_key and lk_secret)
 
-    # 4. Google OAuth Configuration Readiness
+    # 4. Google OAuth Configuration Readiness (ignore untouched .env.example placeholders)
     g_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
     g_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
-    google_configured = bool(g_id and g_secret)
+    google_configured = (
+        bool(g_id and g_secret)
+        and not g_id.lower().startswith("your-")
+        and not g_secret.lower().startswith("your-")
+    )
 
     return {
         "scenarios_defined": scenarios_loaded,
@@ -294,12 +298,13 @@ def run_full_evaluation() -> Dict[str, Any]:
     print()
 
     # 4. Application
-    print("[4/4] Running Application Evaluation (WAL Concurrency & Readiness)...")
+    print("[4/4] Running Application Evaluation (Database, Redis & Readiness)...")
     app_res = evaluate_application()
     print(f"      Scenarios Defined:       {app_res['scenarios_defined']} test scenarios")
-    print(f"      SQLite WAL Mode:         {'ENABLED' if app_res['sqlite_wal_mode'] else 'DISABLED'}")
+    print(f"      Database Ready:          {'READY' if app_res['database_ready'] else 'NOT READY'}")
+    print(f"      Redis Store Ready:       {'READY' if app_res['redis_ready'] else 'NOT READY'}")
     print(f"      LiveKit Cloud Readiness: {'CONFIGURED' if app_res['livekit_webrtc_configured'] else 'NOT CONFIGURED'}")
-    print(f"      Google OAuth Readiness:  {'CONFIGURED' if app_res['google_oauth_configured'] else 'NOT CONFIGURED'}")
+    print(f"      Google OAuth Readiness:  {'CONFIGURED' if app_res['google_oauth_configured'] else 'NOT CONFIGURED (Placeholder/Missing)'}")
     print()
 
     overall_passed = (

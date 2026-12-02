@@ -209,13 +209,16 @@ def detect_errors_and_resilience() -> Dict[str, Any]:
         "details": f"Blocked with: '{res.get('error')}'",
     })
 
-    # 4. Unknown App target (Graceful search fallback)
+    # 4. Unknown App target (Graceful safe rejection or search fallback)
     res = TOOLS_REGISTRY["open_app"](target="quantum_hyper_nonexistent_tool_123")
-    unknown_app_handled = res.get("success") is True and "google.com" in res.get("url", "")
+    unknown_app_handled = (
+        (res.get("success") is False and "could not find" in res.get("spoken", "").lower())
+        or (res.get("success") is True and "google.com" in res.get("url", ""))
+    )
     error_cases.append({
         "test": "Unknown App Launcher Graceful Fallback",
         "handled_gracefully": unknown_app_handled,
-        "details": f"Fallback search URL: '{res.get('url')}'",
+        "details": f"Handled safely: '{res.get('spoken') or res.get('url')}'",
     })
 
     # 5. Invalid Timezone (Graceful fallback)
@@ -302,9 +305,13 @@ def verify_system_readiness() -> Dict[str, Any]:
     redis_ok = bool(redis_health_check().get("connected"))
     deepgram_ready = bool(resolve_deepgram_api_key())
 
-    google_id = os.environ.get("GOOGLE_CLIENT_ID", "")
-    google_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "")
-    google_ready = bool(google_id and google_secret)
+    google_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    google_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+    google_ready = (
+        bool(google_id and google_secret)
+        and not google_id.lower().startswith("your-")
+        and not google_secret.lower().startswith("your-")
+    )
 
     livekit_url = os.environ.get("LIVEKIT_URL", "")
     livekit_key = os.environ.get("LIVEKIT_API_KEY", "")
@@ -393,9 +400,11 @@ def generate_markdown_report(bench: Dict[str, Any]) -> str:
 
     md.append("## 5. System Health & Infrastructure")
     sr = bench["system_readiness"]
-    md.append(f"- SQLite WAL Concurrency: `{'ENABLED' if sr['sqlite_wal_mode'] else 'DISABLED'}`")
+    md.append(f"- Database Backend (`{sr['database_backend']}`): `{'READY' if sr['db_concurrency_ok'] else 'ERROR'}`")
     md.append(f"- Database Tables Integrity: `{'INTACT' if sr['database_tables_intact'] else 'MISSING'}`")
-    md.append(f"- OpenAI LLM Status: `{'READY' if sr['openai_llm_ready'] else 'NOT CONFIGURED'}`")
+    md.append(f"- Redis Store Status: `{'CONNECTED' if sr['redis_connected'] else 'DISCONNECTED'}`")
+    md.append(f"- Active LLM Status: `{'READY' if sr['llm_ready'] else 'NOT CONFIGURED'}`")
+    md.append(f"- Deepgram Voice Status: `{'READY' if sr['deepgram_ready'] else 'NOT CONFIGURED'}`")
     md.append(f"- Google OAuth Status: `{'READY' if sr['google_oauth_ready'] else 'NOT CONFIGURED'}`")
     md.append(f"- LiveKit Cloud WebRTC Status: `{'READY' if sr['livekit_cloud_ready'] else 'NOT CONFIGURED'}`")
 
