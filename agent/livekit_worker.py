@@ -1453,6 +1453,7 @@ def _build_resilient_engines(vad_detector: silero.VAD) -> tuple[Any, Any, Any]:
     llm_api_key = llm_cfg["api_key"] or "missing-api-key"
     fallback_model = os.environ.get("FALLBACK_LLM_MODEL", "").strip()
 
+    from agent.llm_config import llm_extra_body
     llm_kwargs: dict[str, Any] = {
         "model": llm_model,
         "base_url": llm_base,
@@ -1460,8 +1461,9 @@ def _build_resilient_engines(vad_detector: silero.VAD) -> tuple[Any, Any, Any]:
         "temperature": 0.2,
         "max_completion_tokens": 300,
     }
-    if llm_cfg.get("provider") == "openrouter" and not _env_flag("NEMOTRON_REASONING", default=False):
-        llm_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+    eb = llm_extra_body(llm_cfg.get("provider", ""))
+    if eb:
+        llm_kwargs["extra_body"] = eb
     if llm_cfg.get("default_headers"):
         llm_kwargs["extra_headers"] = llm_cfg["default_headers"]
     primary_llm = openai.LLM(**llm_kwargs)
@@ -1470,15 +1472,17 @@ def _build_resilient_engines(vad_detector: silero.VAD) -> tuple[Any, Any, Any]:
         llm_candidates.append(openai.LLM(**{**llm_kwargs, "model": fallback_model}))
     nvidia_fb_key = llm_cfg.get("nvidia_api_key", "")
     if llm_cfg["provider"] != "nvidia_nim" and nvidia_fb_key:
-        llm_candidates.append(
-            openai.LLM(
-                model="nvidia/nemotron-3-ultra-550b-a55b",
-                base_url="https://integrate.api.nvidia.com/v1",
-                api_key=nvidia_fb_key,
-                temperature=0.2,
-                max_completion_tokens=300,
-            )
-        )
+        nim_fb_kwargs: dict[str, Any] = {
+            "model": "nvidia/nemotron-3-ultra-550b-a55b",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "api_key": nvidia_fb_key,
+            "temperature": 0.2,
+            "max_completion_tokens": 300,
+        }
+        nim_eb = llm_extra_body("nvidia_nim")
+        if nim_eb:
+            nim_fb_kwargs["extra_body"] = nim_eb
+        llm_candidates.append(openai.LLM(**nim_fb_kwargs))
     if llm_cfg["provider"] != "openai" and openai_api_key:
         fb_oai_model = os.environ.get("OPENAI_FALLBACK_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
         llm_candidates.append(openai.LLM(model=fb_oai_model, api_key=openai_api_key, temperature=0.2, max_completion_tokens=300))

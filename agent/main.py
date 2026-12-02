@@ -997,11 +997,14 @@ async def _run_openai_tool_loop(
             "messages": messages,
             "tools": ACTIVE_TOOL_SCHEMAS,
             "tool_choice": "auto",
-            "temperature": 0.3,
-            "max_tokens": 600,
+            "temperature": 0.2,
+            "max_tokens": 300,
         }
-        if base_url and "openrouter.ai" in base_url.lower() and os.environ.get("NEMOTRON_REASONING", "false").lower() not in {"1", "true", "yes"}:
-            req_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+        from agent.llm_config import llm_extra_body
+        active_prov = "openrouter" if (base_url and "openrouter.ai" in base_url.lower()) else ("nvidia_nim" if (base_url and "nvidia.com" in base_url.lower()) else "")
+        eb = llm_extra_body(active_prov)
+        if eb:
+            req_kwargs["extra_body"] = eb
 
         response = await client.chat.completions.create(**req_kwargs)
         if not response or not response.choices:

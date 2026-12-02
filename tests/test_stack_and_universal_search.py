@@ -435,3 +435,23 @@ def test_openrouter_includes_nvidia_nim_failover_when_nvidia_key_present(monkeyp
 
     _, llm_eng, _ = _build_resilient_engines(vad_detector=MagicMock())
     assert isinstance(llm_eng, lk_llm.FallbackAdapter)
+
+
+def test_latency_optimizations_disable_thinking_and_fast_paths(monkeypatch):
+    from agent.llm_config import llm_extra_body
+    from agent.lc_agent import _normalize_fast_greeting, _try_fast_deterministic_turn
+
+    monkeypatch.delenv("NEMOTRON_REASONING", raising=False)
+    assert llm_extra_body("nvidia_nim") == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert llm_extra_body("openrouter") == {"reasoning": {"enabled": False}}
+
+    assert _normalize_fast_greeting("hii") == "hi"
+    assert _normalize_fast_greeting("heyyy!") == "hey"
+    assert _normalize_fast_greeting("hellooo") == "hello"
+
+    g_out = _try_fast_deterministic_turn("hii", "sess-fast-g", "guest", {"passed": True})
+    assert g_out is not None and g_out["status"] == "success" and g_out["tool_calls_executed"] == []
+
+    m_out = _try_fast_deterministic_turn("Calculate 18% of 2500", "sess-fast-m", "guest", {"passed": True})
+    assert m_out is not None and "450" in m_out["spoken"] and m_out["tool_calls_executed"][0]["tool"] == "calculator"
+

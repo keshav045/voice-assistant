@@ -33,7 +33,7 @@ from agent.lc_tools import (
     _CURRENT_USER_QUERY,
     LANGGRAPH_TOOLS,
 )
-from agent.llm_config import require_llm_config, resolve_llm_config
+from agent.llm_config import llm_extra_body, require_llm_config, resolve_llm_config
 from agent.persistence import get_checkpointer
 from agent.prompts import SYSTEM_PROMPT
 from agent.screening import screen_input, screen_output
@@ -71,30 +71,35 @@ def get_model(custom_llm: Optional[Any] = None, streaming: bool = False) -> Any:
         "base_url": cfg["base_url"],
         "api_key": cfg["api_key"] or "missing-api-key",
         "temperature": 0.2,
+        "max_tokens": 300,
         "timeout": 35.0,
         "max_retries": 1,
         "streaming": streaming,
     }
     if cfg.get("default_headers"):
         llm_kwargs["default_headers"] = cfg["default_headers"]
-    if cfg["provider"] == "openrouter" and os.environ.get("NEMOTRON_REASONING", "false").lower() not in {"1", "true", "yes"}:
-        llm_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+    extra_b = llm_extra_body(cfg["provider"])
+    if extra_b:
+        llm_kwargs["extra_body"] = extra_b
 
     bound_primary = ChatOpenAI(**llm_kwargs).bind_tools(LANGGRAPH_TOOLS)
     fallbacks = []
     nvidia_fb_key = cfg.get("nvidia_api_key", "")
     if cfg["provider"] != "nvidia_nim" and nvidia_fb_key:
-        fallbacks.append(
-            ChatOpenAI(
-                model="nvidia/nemotron-3-ultra-550b-a55b",
-                base_url="https://integrate.api.nvidia.com/v1",
-                api_key=nvidia_fb_key,
-                temperature=0.2,
-                timeout=35.0,
-                max_retries=1,
-                streaming=streaming,
-            ).bind_tools(LANGGRAPH_TOOLS)
-        )
+        nim_fb_kwargs: Dict[str, Any] = {
+            "model": "nvidia/nemotron-3-ultra-550b-a55b",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "api_key": nvidia_fb_key,
+            "temperature": 0.2,
+            "max_tokens": 300,
+            "timeout": 35.0,
+            "max_retries": 1,
+            "streaming": streaming,
+        }
+        nim_extra = llm_extra_body("nvidia_nim")
+        if nim_extra:
+            nim_fb_kwargs["extra_body"] = nim_extra
+        fallbacks.append(ChatOpenAI(**nim_fb_kwargs).bind_tools(LANGGRAPH_TOOLS))
     openai_fb_key = cfg.get("openai_api_key", "")
     if cfg["provider"] != "openai" and openai_fb_key:
         fb_model = os.environ.get("OPENAI_FALLBACK_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
@@ -173,14 +178,20 @@ def build_agent_graph(
     def agent_node(state: AgentState) -> Dict[str, List[BaseMessage]]:
         raw_msgs = state.get("messages", [])
         if not raw_msgs or not isinstance(raw_msgs[0], SystemMessage):
-            sys_txt = SYSTEM_PROMPT
+            from datetime import datetime
+            now_local = datetime.now()
+            sys_txt = (
+                f"{SYSTEM_PROMPT}\n\n"
+                f"Today's date is {now_local.strftime('%A, %B %d, %Y')} (year {now_local.year}). "
+                f"Always use {now_local.year} for live queries."
+            )
             try:
                 from db.models import db_list_facts
                 uid = _CURRENT_USER_ID.get("guest") or "guest"
                 facts = db_list_facts(user_id=uid)
                 if facts:
                     facts_txt = "\n".join(f"- {f['fact']}" for f in facts[:10])
-                    sys_txt = f"{SYSTEM_PROMPT}\n\nRemembered User Facts:\n{facts_txt}"
+                    sys_txt = f"{sys_txt}\n\nRemembered User Facts:\n{facts_txt}"
             except Exception:
                 pass
             msgs_to_send = [SystemMessage(content=sys_txt)] + list(raw_msgs)
@@ -203,6 +214,102 @@ def build_agent_graph(
 
 # Singleton graph initialized at startup
 graph = build_agent_graph()
+_DEFAULT_GRAPH_REF = graph
+
+
+def _normalize_fast_greeting(text: str) -> str:
+    """Normalize elongated casual greetings like 'hii', 'heyyy', 'hellooo'."""
+    import re as _re
+    norm = _re.sub(r"[^a-z\s']", "", (text or "").lower().strip())
+    norm = _re.sub(r"\s+", " ", norm).strip()
+    norm = _re.sub(r"(.)\1{2,}", r"\1", norm)
+    if _re.fullmatch(r"hi+", norm):
+        return "hi"
+    if _re.fullmatch(r"he+y+", norm):
+        return "hey"
+    if _re.fullmatch(r"hel+o+", norm):
+        return "hello"
+    return norm
+
+
+def _try_fast_deterministic_turn(
+    clean_prompt: str,
+    session_id: str,
+    user_id: str,
+    screening_dict: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Execute instant local/live tool fast-paths (greetings, simple math, clock, live web search) without multi-round LLM overhead."""
+    import re as _re
+    from agent.tools import calc as _calc_impl, search as _search_impl
+
+    def _finish(reply_txt: str, tools_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+        screened = screen_output(reply_txt, tool_calls=tools_list).sanitized_text or reply_txt
+        try:
+            from agent.session import add_turn
+            add_turn(session_id, clean_prompt, screened)
+        except Exception:
+            pass
+        return {
+            "reply": screened,
+            "spoken": screened,
+            "needs_confirmation": False,
+            "tool_calls_executed": tools_list,
+            "status": "success",
+            "session_id": session_id,
+            "screening": screening_dict,
+        }
+
+    # 1. Fast conversational greetings & smalltalk (0ms)
+    _fast_greetings = {
+        "hello": "Hello! How can I help you today?",
+        "hi": "Hi there! How can I help you today?",
+        "hey": "Hey! What can I help you with?",
+        "namaste": "Namaste! How can I help you today?",
+        "hola": "Hello! How can I help you today?",
+        "good morning": "Good morning! How can I help you today?",
+        "good afternoon": "Good afternoon! How can I help you today?",
+        "good evening": "Good evening! How can I help you today?",
+        "good night": "Good night! Let me know if you need anything.",
+        "how are you": "I am doing great and ready to help. What would you like to do?",
+        "how are you doing": "I am doing great and ready to help. What would you like to do?",
+        "whats up": "Ready to help! Ask me to search, calculate, manage tasks, or send an email.",
+        "who are you": "I am Nexus AI, your real-time voice and productivity assistant.",
+        "what can you do": "I can search live web news and cricket scores, check medicines, run math or Python, and send or read your Gmail when connected.",
+        "thanks": "You are welcome! Let me know if you need anything else.",
+        "thank you": "You are welcome! Let me know if you need anything else.",
+        "bye": "Goodbye! Reach out anytime you need me.",
+        "goodbye": "Goodbye! Reach out anytime you need me.",
+    }
+    norm_g = _normalize_fast_greeting(clean_prompt)
+    if norm_g in _fast_greetings:
+        return _finish(_fast_greetings[norm_g], [])
+
+    low = clean_prompt.lower().strip()
+    # Skip fast-paths on multi-step/personal/email/task/calendar/app commands
+    if any(k in low for k in ["email", "mail", "gmail", "inbox", "task", "calendar", "meeting", "schedule", "whatsapp", "remember", "forget", "docs", "open ", "launch ", "python"]):
+        return None
+
+    # 2. Fast arithmetic calculator (2-5ms vs 5,000ms LLM roundtrip)
+    if (_re.match(r"^(?:calculate|compute|evaluate|what\s+is|whats)\b", low) or _re.search(r"\d\s*[+\-*/%]\s*\d", low)) and any(c.isdigit() for c in clean_prompt):
+        if not any(w in low for w in ["weather", "score", "match", "news", "price", "time", "population", "president", "who"]):
+            calc_res = _calc_impl.calculator(expression=clean_prompt)
+            if calc_res.get("success") and calc_res.get("spoken"):
+                return _finish(calc_res["spoken"], [{"tool": "calculator", "args": {"expression": clean_prompt}, "result": calc_res}])
+
+    # 3. Fast time lookup
+    if low in {"time", "current time", "what time is it", "what is the time"}:
+        t_res = _search_impl.get_current_time()
+        if t_res.get("success") and t_res.get("spoken"):
+            return _finish(t_res["spoken"], [{"tool": "get_current_time", "args": {}, "result": t_res}])
+
+    # 4. Fast live web search / cricket score / news (~1s vs 15-19s 3-step LLM loop)
+    if is_web_search_query(clean_prompt):
+        search_q = extract_web_search_query(clean_prompt) or clean_prompt
+        ws_res = run_web_search_tool(query=search_q, max_results=5)
+        if ws_res.get("success") and ws_res.get("spoken"):
+            return _finish(ws_res["spoken"], [{"tool": "web_search", "args": {"query": search_q, "max_results": 5}, "result": ws_res}])
+
+    return None
 
 
 def run_langgraph_turn(
@@ -235,36 +342,16 @@ def run_langgraph_turn(
 
     clean_prompt = input_screen.sanitized_text
 
-    # Fast conversational greeting / pleasantry path for live interactive turns
-    _fast_greetings = {
-        "hello": "Hello! How can I help you today?",
-        "hi": "Hi there! How can I help you today?",
-        "hey": "Hey! What can I help you with?",
-        "good morning": "Good morning! How can I help you today?",
-        "good afternoon": "Good afternoon! How can I help you today?",
-        "good evening": "Good evening! How can I help you today?",
-        "thanks": "You are welcome! Let me know if you need anything else.",
-        "thank you": "You are welcome! Let me know if you need anything else.",
-        "bye": "Goodbye! Reach out anytime you need me.",
-        "goodbye": "Goodbye! Reach out anytime you need me.",
-    }
-    _norm_greet = clean_prompt.lower().strip(" .!?")
-    if is_live_default and _norm_greet in _fast_greetings:
-        fast_reply = _fast_greetings[_norm_greet]
-        try:
-            from agent.session import add_turn
-            add_turn(session_id, clean_prompt, fast_reply)
-        except Exception:
-            pass
-        return {
-            "reply": fast_reply,
-            "spoken": fast_reply,
-            "needs_confirmation": False,
-            "tool_calls_executed": [],
-            "status": "success",
-            "session_id": session_id,
-            "screening": input_screen.to_dict(),
-        }
+    is_real_unmocked = (graph_instance is None) and (active_graph is _DEFAULT_GRAPH_REF)
+    if is_real_unmocked:
+        fast_out = _try_fast_deterministic_turn(
+            clean_prompt=clean_prompt,
+            session_id=session_id,
+            user_id=user_id,
+            screening_dict=input_screen.to_dict(),
+        )
+        if fast_out is not None:
+            return fast_out
 
     callbacks = get_active_callbacks(session_id=session_id, user_id=user_id)
     cfg = {"configurable": {"thread_id": session_id}, "callbacks": callbacks}

@@ -136,6 +136,18 @@ def resolve_llm_config() -> Dict[str, Any]:
     }
 
 
+def llm_extra_body(provider: str) -> Dict[str, Any]:
+    """Disable hidden reasoning tokens by default on OpenRouter and NVIDIA NIM for lower latency."""
+    if os.environ.get("NEMOTRON_REASONING", "false").strip().lower() in {"1", "true", "yes", "on"}:
+        return {}
+    prov = (provider or "").strip().lower()
+    if prov == "openrouter":
+        return {"reasoning": {"enabled": False}}
+    if prov == "nvidia_nim":
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return {}
+
+
 def require_llm_config() -> Dict[str, Any]:
     """Return resolved LLM config or raise a clear configuration error when credentials are missing."""
     cfg = resolve_llm_config()
