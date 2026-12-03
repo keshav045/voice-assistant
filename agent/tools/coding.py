@@ -1,13 +1,14 @@
-"""Safe Python code runner tool for coding assistance, mathematical calculations, and algorithmic reasoning."""
+"""Opt-in Python runner for trusted local use."""
 
 import ast
+import os
 import subprocess
 import sys
 from typing import Any, Dict
 
 
 def run_python_code(code: str) -> Dict[str, Any]:
-    """Execute a Python code snippet safely with AST inspection and timeout protection.
+    """Execute a Python snippet on the host when the operator enables it.
     
     Args:
         code: Python source code string to execute.
@@ -15,6 +16,10 @@ def run_python_code(code: str) -> Dict[str, Any]:
     Returns:
         Dict with success status, stdout output, and spoken summary.
     """
+    if os.environ.get("ENABLE_HOST_PYTHON", "").strip().lower() not in {"1", "true", "yes"}:
+        return {"success": False, "error": "Host Python execution is disabled.",
+                "spoken": "Python execution is disabled. I can help write or explain the code."}
+
     clean_code = code.strip()
     if not clean_code:
         return {"success": False, "output": "No code provided.", "spoken": "No code was provided to run."}
@@ -55,10 +60,12 @@ def run_python_code(code: str) -> Dict[str, Any]:
             "spoken": f"Syntax error in code: {syn_err}",
         }
 
-    # Execute in an isolated subprocess with hard 2.5 second timeout
+    # Only pass the host settings needed to start Python. The subprocess retains OS permissions.
+    child_env = {name: os.environ[name] for name in ("SystemRoot", "WINDIR", "TEMP", "TMP") if name in os.environ}
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", clean_code],
+            [sys.executable, "-I", "-c", clean_code],
+            env=child_env,
             capture_output=True,
             text=True,
             timeout=2.5,

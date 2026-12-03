@@ -31,25 +31,27 @@ from rag.store import search_doc_chunks
 @pytest.mark.asyncio
 async def test_hitl_confirmation_stages_before_mutation_and_resumes():
     """create_event and delete_task must NOT mutate DB before confirmation and must mutate only after yes."""
-    uid = f"hitl-user-{uuid.uuid4().hex[:6]}"
     sess = f"hitl-sess-{uuid.uuid4().hex[:6]}"
-    task = db_add_task(title="Delete me after confirmation", user_id=uid)
-
     client = TestClient(app)
+    account = client.post("/api/auth/signup", json={"username": f"hitl-{uuid.uuid4().hex[:8]}", "password": "Password123!"}).json()
+    uid = account["user"]["id"]
+    headers = {"Authorization": f"Bearer {account['token']}"}
+    task = db_add_task(title="Delete me after confirmation", user_id=uid)
 
     # 1. Stage delete_task via turn (LLM/fallback path)
     with patch("agent.main._run_openai_tool_loop") as mock_loop:
         # Simulate direct dispatch fallback by temporarily testing staged helper through process_user_turn fallback
         from agent.main import _stage_or_execute_tool
+        from agent.session import scoped_session_id
 
-        res, req_conf = await _stage_or_execute_tool("delete_task", {"task_id": task["id"]}, sess, uid, f"delete task {task['id']}")
+        res, req_conf = await _stage_or_execute_tool("delete_task", {"task_id": task["id"]}, scoped_session_id(uid, sess), uid, f"delete task {task['id']}")
         assert req_conf is True
         assert res["success"] is True
         # DB must still contain the task BEFORE confirmation!
         assert any(t["id"] == task["id"] for t in db_list_tasks(user_id=uid))
 
     # 2. Confirm via /api/chat/confirm -> must execute delete ONCE
-    conf_res = client.post("/api/chat/confirm", json={"session_id": sess, "approved": True, "user_id": uid})
+    conf_res = client.post("/api/chat/confirm", json={"session_id": sess, "approved": True}, headers=headers)
     assert conf_res.status_code == 200
     assert conf_res.json()["status"] == "success"
     assert not any(t["id"] == task["id"] for t in db_list_tasks(user_id=uid))
@@ -57,20 +59,17 @@ async def test_hitl_confirmation_stages_before_mutation_and_resumes():
     # 3. Verify cancel does not create calendar event
     sess_cal = f"hitl-cal-{uuid.uuid4().hex[:6]}"
     before_count = len(db_list_calendar_events(user_id=uid))
-    from agent.main import _stage_or_execute_tool
-    ev_res, ev_req = await _stage_or_execute_tool(
-        "create_event",
-        {"title": "Unconfirmed Sync", "start": "tomorrow 4 PM", "end": "tomorrow 5 PM"},
-        sess_cal,
-        uid,
-        "schedule meeting Unconfirmed Sync tomorrow from 4 to 5 PM",
-    )
-    assert ev_req is True
-    assert ev_res["success"] is True
+    calendar_turn = client.post("/api/chat", headers=headers, json={
+        "message": "schedule meeting Unconfirmed Sync tomorrow from 4 to 5 PM",
+        "session_id": sess_cal,
+        "use_langgraph": False,
+    })
+    assert calendar_turn.status_code == 200
+    assert calendar_turn.json()["requires_confirmation"] is True, calendar_turn.text
     assert len(db_list_calendar_events(user_id=uid)) == before_count
 
-    cancel_turn = await process_user_turn("no, cancel that", session_id=sess_cal, user_id=uid)
-    assert "cancel" in cancel_turn["spoken_reply"].lower()
+    cancel_turn = client.post("/api/chat/confirm", headers=headers, json={"session_id": sess_cal, "approved": False})
+    assert "cancel" in cancel_turn.json()["spoken_reply"].lower()
     assert len(db_list_calendar_events(user_id=uid)) == before_count
 
     # Email send must also stage HITL confirmation without calling email delivery prematurely
@@ -113,6 +112,33 @@ def test_oauth_isolation_and_no_cross_user_wipe():
 
     db_delete_user_oauth(user_id=alice["id"], provider="google")
     db_delete_user_oauth(user_id="guest", provider="google")
+
+
+def test_calendar_conflicts_include_overnight_events(monkeypatch):
+    from agent.tools.calendar import list_events
+
+    monkeypatch.setenv("DEFAULT_TIMEZONE", "UTC")
+    owner = uuid.uuid4().hex
+    assert create_event("Overnight work", "2026-03-10T23:00Z", "2026-03-11T09:30Z", user_id=owner)["success"]
+    assert not create_event("Invalid booking", "not a date", user_id=owner)["success"]
+    assert list_events(start="2026-03-11", end="2026-03-12", user_id=owner)["count"] == 1
+    assert find_free_slot(30, "2026-03-11", user_id=owner)["slot"]["start"] == "09:30"
+
+
+def test_document_reingestion_preserves_other_owners_and_previous_text(tmp_path):
+    from rag.ingest import ingest_file
+    from rag.store import add_doc_chunk
+
+    doc = tmp_path / f"document-{uuid.uuid4().hex}.txt"
+    owner = uuid.uuid4().hex
+    add_doc_chunk(doc.name, "Other owner's text", user_id=owner)
+    doc.write_text("Current document text", encoding="utf-8")
+    assert ingest_file(doc) == 1
+    doc.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="No readable text"):
+        ingest_file(doc)
+    assert search_doc_chunks("Other owner's text", user_id=owner)[0]["text"] == "Other owner's text"
+    assert next(row for row in search_doc_chunks("Current document text", top_k=100) if row["file"] == doc.name)["text"] == "Current document text"
 
 
 def test_google_oauth_callback_escapes_xss():

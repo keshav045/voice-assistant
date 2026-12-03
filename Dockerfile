@@ -16,6 +16,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
+    libportaudio2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies first for optimal Docker layer caching

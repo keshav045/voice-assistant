@@ -470,8 +470,8 @@ class LocalPiperTTS(tts.TTS):
 
     def __init__(self, voice: str | None = None):
         self._voice = (voice or os.environ.get("PIPER_VOICE", "en_US-lessac-medium")).strip() or "en_US-lessac-medium"
-        loaded = _get_piper_voice(self._voice)
-        sr = int(getattr(getattr(loaded, "config", None), "sample_rate", 22050) or 22050)
+        self._loaded_voice = _get_piper_voice(self._voice)
+        sr = int(getattr(getattr(self._loaded_voice, "config", None), "sample_rate", 22050) or 22050)
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
             sample_rate=sr,
@@ -480,7 +480,7 @@ class LocalPiperTTS(tts.TTS):
 
     @property
     def is_available(self) -> bool:
-        return _resolve_piper_model_path(self._voice).exists()
+        return self._loaded_voice is not None
 
     def synthesize(
         self,
@@ -499,9 +499,9 @@ class PiperChunkedStream(tts.ChunkedStream):
         if not clean:
             return
 
-        voice = await asyncio.to_thread(_get_piper_voice, self._tts._voice)
+        voice = self._tts._loaded_voice
         if voice is None:
-            raise RuntimeError(f"Offline Piper TTS model not found for voice '{self._tts._voice}'")
+            raise RuntimeError(f"Offline Piper TTS voice is unavailable: '{self._tts._voice}'")
 
         pcm_chunks = await asyncio.to_thread(
             lambda: [c.audio_int16_bytes for c in voice.synthesize(clean) if c.audio_int16_bytes]

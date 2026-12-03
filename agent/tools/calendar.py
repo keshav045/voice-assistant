@@ -1,9 +1,10 @@
 """Calendar tools for persistent SQLite schedule and free-slot planning."""
 
 import datetime
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
-import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from db.models import db_add_calendar_event, db_list_calendar_events
 
@@ -11,9 +12,15 @@ from db.models import db_add_calendar_event, db_list_calendar_events
 _CALENDAR_STORE: Dict[str, Dict[str, Any]] = {}
 
 
+def _calendar_timezone() -> ZoneInfo:
+    try:
+        return ZoneInfo(os.environ.get("DEFAULT_TIMEZONE", "").strip() or "Asia/Kolkata")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("Asia/Kolkata")
+
+
 def _local_today() -> datetime.date:
-    tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-    return datetime.datetime.now(tz).date()
+    return datetime.datetime.now(_calendar_timezone()).date()
 
 
 def _seed_defaults_if_empty(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -81,7 +88,7 @@ def _parse_event_datetime(
         return None
     raw = str(dt_str).strip()
     lower = raw.lower()
-    tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    tz = _calendar_timezone()
 
     # Strip "+ 30m" helper or trailing punctuation
     raw_iso = raw.replace("Z", "+00:00")
@@ -104,13 +111,15 @@ def _parse_event_datetime(
             try:
                 base_date = datetime.date.fromisoformat(m_date.group(1))
             except ValueError:
-                pass
+                return None
 
     # Match 12h "4 pm", "4:30 pm", "5 baje" or 24h "16:00"
     m_12 = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)\b", lower)
     if m_12:
         hr = int(m_12.group(1))
         mn = int(m_12.group(2) or 0)
+        if not 1 <= hr <= 12 or mn > 59:
+            return None
         ampm = m_12.group(3).replace(".", "")
         if ampm == "pm" and hr < 12:
             hr += 12
@@ -136,11 +145,12 @@ def _parse_event_datetime(
     return None
 
 
-def _event_matches_date(evt: Dict[str, Any], target_date: datetime.date) -> bool:
-    s_dt = _parse_event_datetime(str(evt.get("start", "")))
-    if s_dt is None:
-        return True
-    return s_dt.date() == target_date
+def _event_interval(event: Dict[str, Any]) -> Optional[Tuple[datetime.datetime, datetime.datetime]]:
+    start = _parse_event_datetime(event.get("start", ""))
+    if start is None:
+        return None
+    end = _parse_event_datetime(event.get("end", ""), start.date())
+    return start, end if end and end > start else start + datetime.timedelta(minutes=30)
 
 
 def list_events(
@@ -155,9 +165,20 @@ def list_events(
     if calendar_id and calendar_id != "primary":
         events = [e for e in events if e.get("calendar_id", "primary") == calendar_id]
 
-    target_date = _resolve_target_date(start or date)
-    if target_date is not None:
-        events = [e for e in events if _event_matches_date(e, target_date)]
+    label = (date or "today").strip().lower()
+    first_day = _resolve_target_date(start or date)
+    last_day = _resolve_target_date(end) if end else (first_day if not start else None)
+    if not start and label in {"week", "upcoming"}:
+        first_day = _local_today()
+        last_day = first_day + datetime.timedelta(days=6) if label == "week" else None
+    if (start and first_day is None) or (end and last_day is None) or (first_day and last_day and first_day > last_day):
+        return {"success": False, "events": [], "count": 0, "spoken": "Please provide a valid calendar date range."}
+    if first_day or last_day:
+        tz = _calendar_timezone()
+        after = datetime.datetime.combine(first_day, datetime.time.min, tz) if first_day else None
+        before = datetime.datetime.combine(last_day + datetime.timedelta(days=1), datetime.time.min, tz) if last_day else None
+        events = [e for e in events if (interval := _event_interval(e))
+                  and (after is None or interval[1] > after) and (before is None or interval[0] < before)]
 
     if not events:
         label = date or "today"
@@ -171,7 +192,8 @@ def list_events(
 
     event_summaries = []
     for e in events:
-        start_time = e["start"].split("T")[1][:5] if "T" in e["start"] else e["start"]
+        interval = _event_interval(e)
+        start_time = interval[0].astimezone(_calendar_timezone()).strftime("%H:%M") if interval else e["start"]
         event_summaries.append(f"{e['title']} at {start_time}")
 
     spoken_summary = (
@@ -196,17 +218,10 @@ def find_free_slot(
     """Suggest the earliest open working-hours slot without conflicting with existing events."""
     dur = max(5, min(int(duration_minutes or 30), 480))
     target_date = _resolve_target_date(window) or _local_today()
-    tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    tz = _calendar_timezone()
 
     events = _seed_defaults_if_empty(user_id=user_id)
-    busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
-    for e in events:
-        s_dt = _parse_event_datetime(str(e.get("start", "")), default_date=target_date)
-        e_dt = _parse_event_datetime(str(e.get("end", "")), default_date=target_date)
-        if s_dt and s_dt.date() == target_date:
-            if not e_dt or e_dt <= s_dt:
-                e_dt = s_dt + datetime.timedelta(minutes=30)
-            busy.append((s_dt, e_dt))
+    busy = [interval for event in events if (interval := _event_interval(event))]
 
     day_start = datetime.datetime(target_date.year, target_date.month, target_date.day, 9, 0, tzinfo=tz)
     day_end = datetime.datetime(target_date.year, target_date.month, target_date.day, 18, 0, tzinfo=tz)
@@ -262,33 +277,19 @@ def create_event(
     s_dt = _parse_event_datetime(str(start))
     e_dt = _parse_event_datetime(str(end), default_date=s_dt.date() if s_dt else None) if end else None
 
-    # Validate interval ordering whenever both start & end parse
-    if s_dt and e_dt and e_dt <= s_dt:
+    if not s_dt or (end and not e_dt):
+        return {"success": False, "error": "Invalid event time.", "spoken": "Please provide a valid event start and end time."}
+
+    e_dt = e_dt or s_dt + datetime.timedelta(minutes=30)
+    if e_dt <= s_dt:
         return {
             "success": False,
             "error": "End time cannot be earlier than start time.",
             "spoken": "The event end time cannot be earlier than the start time.",
         }
 
-    # Preserve string-level guard for partially phrased inputs like "5 PM" to "4 PM"
-    s_str = str(start).lower()
-    e_str = str(end or "").lower()
-    if ("5 pm" in s_str or "17:00" in s_str) and ("4 pm" in e_str or "16:00" in e_str):
-        return {
-            "success": False,
-            "error": "End time cannot be earlier than start time.",
-            "spoken": "The event end time cannot be earlier than the start time.",
-        }
-
-    norm_start = s_dt.isoformat() if s_dt else str(start).strip()
-    if e_dt:
-        norm_end = e_dt.isoformat()
-    elif end:
-        norm_end = str(end).strip()
-    elif s_dt:
-        norm_end = (s_dt + datetime.timedelta(minutes=30)).isoformat()
-    else:
-        norm_end = f"{norm_start} + 30m"
+    norm_start = s_dt.isoformat()
+    norm_end = e_dt.isoformat()
 
     if dry_run:
         return {

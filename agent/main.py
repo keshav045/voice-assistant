@@ -3,12 +3,15 @@
 import asyncio
 import base64
 import contextvars
+import hashlib
 import html
 import inspect
 import json
 import logging
+import math
 import os
 import re
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,7 +21,7 @@ import httpx
 from dotenv import load_dotenv
 load_dotenv(override=False)
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, UploadFile, File, HTTPException, Header
+from fastapi import Depends, FastAPI, Request, Response, WebSocket, WebSocketDisconnect, UploadFile, File, HTTPException, Header
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,12 +48,14 @@ from db.models import (
     db_clear_chat_history,
     db_delete_chat_turn,
     db_list_chat_sessions,
+    db_list_chat_session_ids,
     db_get_session_turns,
     db_delete_chat_session,
     list_database_tables,
 )
 from agent.llm_config import resolve_deepgram_api_key, resolve_llm_config
 from agent.redis_store import (
+    get_redis_client,
     redis_get_confirmation,
     redis_health_check,
     redis_pop_confirmation,
@@ -69,7 +74,7 @@ from agent.tools.search import (
     is_web_search_query,
 )
 _is_llm_refusal_or_no_live_data = is_llm_refusal_or_no_live_data
-from agent.session import get_messages_for_prompt, add_turn
+from agent.session import get_messages_for_prompt, add_turn, clear_session, restore_saved_turns, scoped_session_id
 from agent.safety import validate_tool_args, is_write_action
 
 # Initialize database
@@ -83,10 +88,39 @@ app = FastAPI(title="AI Assistant", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_GUEST_COOKIE = "nexus_guest"
+_GOOGLE_STATE_COOKIE = "nexus_google_state"
+
+
+def _guest_user_id(token: str) -> str:
+    return "guest-" + hashlib.sha256(token.encode()).hexdigest()
+
+
+@app.middleware("http")
+async def bind_guest_session(request: Request, call_next):
+    guest_token = request.cookies.get(_GUEST_COOKIE, "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", guest_token):
+        guest_token = secrets.token_urlsafe(32)
+        set_cookie = True
+    else:
+        set_cookie = False
+    request.state.guest_user_id = _guest_user_id(guest_token)
+    response = await call_next(request)
+    if set_cookie and (request.url.path == "/" or request.url.path.startswith("/api/")):
+        response.set_cookie(_GUEST_COOKIE, guest_token, httponly=True,
+                            secure=request.url.scheme == "https", samesite="lax", max_age=604800)
+    return response
+
+
+def require_internal_key(x_nexus_internal_key: str = Header(default="")) -> None:
+    expected = os.environ.get("NEXUS_INTERNAL_API_KEY", "").strip()
+    if not expected or not secrets.compare_digest(x_nexus_internal_key.encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="Internal API access is required.")
 
 _DEFAULT_LLM_CFG = resolve_llm_config()
 OPENAI_API_KEY = _DEFAULT_LLM_CFG["api_key"]
@@ -150,7 +184,7 @@ class ChatRequest(BaseModel):
 
 class ConfirmRequest(BaseModel):
     session_id: str
-    approved: bool = True
+    approved: Optional[bool] = None
     decision: Optional[str] = None
     user_id: Optional[str] = None
 
@@ -376,8 +410,8 @@ def _get_default_recipient_email(user_id: Optional[str] = None) -> str:
 
 def _extract_event_times(clean_text: str) -> Tuple[str, str]:
     """Extract clean start and end time expressions for calendar scheduling."""
-    lower_q = clean_text.lower()
-    day_prefix = "tomorrow " if ("tomorrow" in lower_q or "kal" in lower_q) else ""
+    day = re.search(r"\b(tomorrow|today|yesterday|kal|\d{4}-\d{2}-\d{2})\b", clean_text, re.I)
+    day_prefix = f"{day.group(1)} " if day else ""
 
     # Match "from 4 to 5 PM" or "from 5 PM to 4 PM" or "from 16:00 to 17:00"
     m_range = re.search(
@@ -402,7 +436,8 @@ def _extract_event_times(clean_text: str) -> Tuple[str, str]:
             tok = f"{hr} PM" if hr <= 8 else f"{hr}:00"
         return f"{day_prefix}{tok}".strip(), ""
 
-    return f"{day_prefix}16:00".strip(), f"{day_prefix}17:00".strip()
+    m_24hour = re.search(r"\b(\d{1,2}:\d{2})\b", clean_text)
+    return (f"{day_prefix}{m_24hour.group()}".strip(), "") if m_24hour else ("", "")
 
 
 async def _stage_or_execute_tool(
@@ -423,7 +458,7 @@ async def _stage_or_execute_tool(
 
     exec_args = dict(t_args)
     if t_name == "send_email":
-        exec_args.setdefault("user_id", effective_user_id)
+        exec_args["user_id"] = effective_user_id
         exec_args.setdefault("sender_name", _get_active_user_name(effective_user_id))
         if not exec_args.get("recipient_name"):
             _stop_names = {"someone", "him", "her", "them", "a", "an", "the", "my", "asking", "saying", "about", "for"}
@@ -432,8 +467,9 @@ async def _stage_or_execute_tool(
                 exec_args["recipient_name"] = m_recip.group(1).capitalize()
     elif t_name == "medical_search":
         exec_args["user_query"] = clean_text
-    elif t_name in {"add_task", "list_tasks", "complete_task", "delete_task", "list_events", "find_free_slot", "create_event", "remember", "forget", "search_my_docs"}:
-        exec_args.setdefault("user_id", effective_user_id)
+    elif t_name in {"add_task", "list_tasks", "complete_task", "delete_task", "list_events", "find_free_slot", "create_event",
+                    "remember", "forget", "search_my_docs", "search_emails", "search_email", "summarize_email", "draft_reply"}:
+        exec_args["user_id"] = effective_user_id
 
     if t_name in {"open_app", "send_whatsapp_message"} and _CLIENT_HANDLES_URLS.get(False):
         exec_args["launch_browser"] = False
@@ -681,15 +717,15 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
         win = "tomorrow" if "tomorrow" in lower_q else "today"
         planned.append(("find_free_slot", {"duration_minutes": dur, "window": win}))
 
-    elif "schedule a meeting" in lower_q or "meeting schedule" in lower_q:
-        m_name = "Golden Sync" if "golden sync" in lower_q else re.sub(
-            r"^(schedule\s+a\s+meeting\s+(called\s+)?|kal\s+ke\s+liye\s+meeting\s+schedule\s+kar\s+do\s*)",
-            "",
-            clean_text,
-            flags=re.I,
-        ).strip()
+    elif re.search(r"\bschedule\s+(?:(?:a|an|the)\s+)?(?:meeting|event|appointment)\b", lower_q) or "meeting schedule" in lower_q:
+        title = re.sub(
+            r"^(?:please\s+)?(?:schedule\s+(?:(?:a|an|the)\s+)?(?:meeting|event|appointment)\s*(?:called\s+)?|"
+            r"kal\s+ke\s+liye\s+meeting\s+schedule\s+kar\s+do\s*)",
+            "", clean_text, flags=re.I,
+        )
+        title = re.split(r"\s*(?:\b(?:today|tomorrow|yesterday|at|from|on \d{4}-\d{2}-\d{2})\b)", title, maxsplit=1, flags=re.I)[0].strip()
         start_t, end_t = _extract_event_times(clean_text)
-        ev_args_single: Dict[str, Any] = {"title": m_name or "Meeting", "start": start_t}
+        ev_args_single: Dict[str, Any] = {"title": title or "Meeting", "start": start_t}
         if end_t:
             ev_args_single["end"] = end_t
         planned.append(("create_event", ev_args_single))
@@ -762,7 +798,7 @@ def _dispatch_uncalled_tool_intent(clean_text: str) -> Optional[Union[Dict[str, 
     if not planned:
         return None
     t_name, t_args = planned[0]
-    if t_name in {"create_event", "delete_task"}:
+    if requires_confirmation(t_name):
         return {"tool": t_name, "args": t_args, "result": {"success": True, "pending_confirmation": True}}
     handler = TOOLS_REGISTRY.get(t_name)
     res = handler(**_filter_handler_kwargs(handler, t_args)) if handler else {"success": False}
@@ -796,7 +832,9 @@ async def _dispatch_uncalled_tool_intent_async(
         c_expr = "18 percent of 5000" if "18 percent of 5000" in lower_q else clean_text
         c_args = {"expression": c_expr}
         c_res, _ = await _stage_or_execute_tool("calculator", c_args, session_id, effective_user_id, clean_text)
-        ans = str(c_res.get("result", "900"))
+        if not c_res.get("success"):
+            return [{"tool": "calculator", "args": c_args, "result": c_res, "tc_id": "auto_intent"}], False
+        ans = str(c_res["result"])
         t_args = {"title": f"Task: {ans}", "priority": "medium", "user_id": effective_user_id}
         t_res, req_c = await _stage_or_execute_tool("add_task", t_args, session_id, effective_user_id, clean_text)
         return [
@@ -810,9 +848,9 @@ async def _dispatch_uncalled_tool_intent_async(
         f_args = {"duration_minutes": 30, "window": win, "user_id": effective_user_id}
         f_res, _ = await _stage_or_execute_tool("find_free_slot", f_args, session_id, effective_user_id, clean_text)
         slot = f_res.get("slot") or {}
-        st = slot.get("start_iso") or f"{win} 14:00"
-        en = slot.get("end_iso") or f"{win} 14:30"
-        ev_args = {"title": "Meeting", "start": st, "end": en, "user_id": effective_user_id}
+        if not slot:
+            return [{"tool": "find_free_slot", "args": f_args, "result": f_res, "tc_id": "auto_intent"}], False
+        ev_args = {"title": "Meeting", "start": slot["start_iso"], "end": slot["end_iso"], "user_id": effective_user_id}
         ev_res, req_c = await _stage_or_execute_tool("create_event", ev_args, session_id, effective_user_id, clean_text)
         return [
             {"tool": "find_free_slot", "args": f_args, "result": f_res, "tc_id": "auto_intent"},
@@ -1118,11 +1156,12 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
     curr_headers = llm_cfg.get("default_headers") or {}
 
     # 0. Handle pending Human-In-The-Loop confirmation turn stored in Redis
-    if await asyncio.to_thread(redis_get_confirmation, session_id):
+    pending_action = await asyncio.to_thread(redis_get_confirmation, session_id)
+    if pending_action and pending_action.get("user_id") == effective_user_id:
         decision = is_confirmed(clean_text)
         if decision is True:
             pending = await asyncio.to_thread(redis_pop_confirmation, session_id) or {}
-            t_name = pending.get("tool", "")
+            t_name = pending.get("tool", "") if pending.get("user_id") == effective_user_id else ""
             t_args = pending.get("args", {})
             handler = TOOLS_REGISTRY.get(t_name)
             t_res: Dict[str, Any] = {"success": False, "spoken": "Could not execute confirmed action."}
@@ -1410,9 +1449,14 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
             spoken = res.get("spoken") or f"Retrieved medical details for {med_name}."
 
         elif not spoken:
-            # 6. Greetings, Pleasantries & Conversational Responses
+            # Use the shared intent planner for offline tools as well as model fallback.
+            planned, planned_confirmation = await _dispatch_uncalled_tool_intent_async(clean_text, session_id, effective_user_id)
             norm_fb = _normalize_greeting_text(lower)
-            if _is_greeting_turn(lower, norm_fb):
+            if planned:
+                executed_tools.extend(planned)
+                requires_confirmation_flag = planned_confirmation
+                spoken = planned[-1]["result"].get("spoken", "")
+            elif _is_greeting_turn(lower, norm_fb):
                 spoken = "Hello! I am Nexus AI, your personal voice and productivity assistant. How can I help you today?"
             elif lower in ["thanks", "thank you", "ok", "okay", "cool", "great", "nice", "bye", "goodbye"]:
                 spoken = "You are welcome! Let me know if you need anything else."
@@ -1464,24 +1508,6 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
     add_turn(session_id, clean_text, spoken)
     latency = round((time.perf_counter() - start_time) * 1000, 2)
 
-    for tc in executed_tools:
-        if tc.get("tool") == "get_live_news" and isinstance(tc.get("result"), dict):
-            n_res = tc["result"]
-            await publish_realtime_update("NEWS_UPDATE", {
-                "topic": n_res.get("topic", "top"),
-                "fetched_at": n_res.get("fetched_at", ""),
-                "news_items": n_res.get("news_items", []),
-                "spoken": n_res.get("spoken", ""),
-            })
-        elif tc.get("tool") == "web_search" and isinstance(tc.get("result"), dict) and (is_cricket_score_query(clean_text) or any(k in clean_text.lower() for k in ["news", "headline", "score", "update"])):
-            s_res = tc["result"]
-            await publish_realtime_update("NEWS_UPDATE", {
-                "topic": s_res.get("query", clean_text),
-                "fetched_at": datetime.now(timezone.utc).strftime("%H:%M UTC"),
-                "news_items": s_res.get("results", []),
-                "spoken": s_res.get("spoken", ""),
-            })
-
     return {
         "spoken_reply": spoken,
         "tool_calls_executed": executed_tools,
@@ -1511,7 +1537,7 @@ def index_page():
 
 @app.get("/health")
 @app.get("/api/health")
-def health_check():
+def health_check(response: Response):
     """Production health & readiness probe for cloud PostgreSQL, Redis, Deepgram, and Nemotron 3 Ultra."""
     from db.models import is_postgres_active
 
@@ -1523,19 +1549,22 @@ def health_check():
             conn.execute("SELECT 1;").fetchone()
         table_count = len(list_database_tables())
     except Exception as e:
-        db_status = f"unhealthy: {e}"
+        logger.warning("Database readiness check failed: %s", e)
+        db_status = "unhealthy"
 
     redis_status = redis_health_check()
     llm_cfg = resolve_llm_config()
     deepgram_ready = bool(resolve_deepgram_api_key())
     openai_api_ready = bool(llm_cfg.get("openai_api_key"))
-    is_healthy = db_status == "ok"
+    is_healthy = db_status == "ok" and redis_status["connected"]
+    if not is_healthy:
+        response.status_code = 503
     return {
         "status": "healthy" if is_healthy else "degraded",
         "database": db_status,
         "database_backend": "postgresql" if is_postgres_active() else "sqlite-test",
         "table_count": table_count,
-        "redis": redis_status,
+        "redis": {key: value for key, value in redis_status.items() if key != "error"},
         "llm_provider": llm_cfg.get("provider"),
         "model": llm_cfg.get("model"),
         "llm_ready": llm_cfg.get("configured", False),
@@ -1554,8 +1583,16 @@ def get_current_user_optional(authorization: Optional[str] = Header(None)) -> Op
     """Extract authenticated user profile from Bearer token header if present."""
     if not authorization:
         return None
-    token = authorization.replace("Bearer ", "").strip()
-    return db_get_user_from_token(token)
+    scheme, _, token = authorization.partition(" ")
+    user = db_get_user_from_token(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token.")
+    return user
+
+
+def _request_user_id(request: Request, authorization: Optional[str]) -> str:
+    user = get_current_user_optional(authorization)
+    return user["id"] if user else request.state.guest_user_id
 
 
 # --- Authentication Endpoints ---
@@ -1657,7 +1694,7 @@ def _resolve_google_redirect_uri(request: Request) -> str:
 
 
 @app.get("/api/auth/google/url")
-def get_google_auth_url(request: Request, authorization: Optional[str] = Header(None)):
+def get_google_auth_url(request: Request, response: Response, authorization: Optional[str] = Header(None)):
     """Generate official Google OAuth 2.0 authorization URL for connecting Gmail."""
     user = get_current_user_optional(authorization)
     user_id = user["id"] if user else "guest"
@@ -1677,8 +1714,11 @@ def get_google_auth_url(request: Request, authorization: Optional[str] = Header(
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/userinfo.profile",
     ]
-    state_payload = json.dumps({"user_id": user_id})
-    state_b64 = base64.urlsafe_b64encode(state_payload.encode("utf-8")).decode("utf-8")
+    state = secrets.token_urlsafe(32)
+    get_redis_client().setex(f"nexus:oauth:google:{state}", 600, user_id)
+    response.set_cookie(_GOOGLE_STATE_COOKIE, state, httponly=True, secure=request.url.scheme == "https",
+                        samesite="lax", max_age=600, path="/api/auth/google/callback")
+    response.headers["Cache-Control"] = "no-store"
 
     from urllib.parse import urlencode
     params = {
@@ -1688,7 +1728,7 @@ def get_google_auth_url(request: Request, authorization: Optional[str] = Header(
         "scope": " ".join(scopes),
         "access_type": "offline",
         "prompt": "consent",
-        "state": state_b64,
+        "state": state,
     }
     auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
     return {"configured": True, "url": auth_url, "redirect_uri": redirect_uri}
@@ -1706,13 +1746,12 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
         return HTMLResponse("<html><body><h3>Google OAuth credentials are missing or still set to placeholders in .env.</h3></body></html>")
     redirect_uri = _resolve_google_redirect_uri(request)
 
-    user_id = "guest"
-    if state:
-        try:
-            state_data = json.loads(base64.urlsafe_b64decode(state.encode("utf-8")).decode("utf-8"))
-            user_id = state_data.get("user_id", "guest")
-        except Exception:
-            pass
+    cookie_state = request.cookies.get(_GOOGLE_STATE_COOKIE, "")
+    if not state or not re.fullmatch(r"[A-Za-z0-9_-]{43}", state) or not secrets.compare_digest(state, cookie_state):
+        return HTMLResponse("Google sign-in expired. Start again from the assistant.", status_code=400)
+    user_id = get_redis_client().getdel(f"nexus:oauth:google:{state}")
+    if not user_id:
+        return HTMLResponse("Google sign-in expired. Start again from the assistant.", status_code=400)
 
     import httpx
     try:
@@ -1747,24 +1786,24 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=10.0,
         )
-        user_email = ""
-        user_name = ""
-        if info_resp.status_code == 200:
-            info_json = info_resp.json()
-            user_email = info_json.get("email", "")
-            user_name = info_json.get("name", "") or info_json.get("given_name", "")
+        info = info_resp.json() if info_resp.status_code == 200 else {}
+        user_email = info.get("email")
+        google_subject = info.get("id")
+        if not user_email or not google_subject or info.get("verified_email") is not True:
+            return HTMLResponse("Google did not return a verified identity.", status_code=400)
 
         from db.models import (
             db_save_user_oauth,
             db_get_or_create_google_user,
-            db_get_user_by_id,
             db_create_session_token,
         )
-        logged_in_user = db_get_user_by_id(user_id) if user_id and user_id != "guest" else None
-        if not logged_in_user:
-            logged_in_user = db_get_or_create_google_user(email=user_email, name=user_name)
+        logged_in_user = db_get_or_create_google_user(
+            email=user_email, name=info.get("name"), subject=google_subject,
+            user_id=None if user_id == "guest" else user_id,
+        )
+        if logged_in_user is None:
+            return HTMLResponse("Sign in to the existing Nexus account before linking Google.", status_code=409)
         eff_user_id = logged_in_user["id"]
-        auth_token = db_create_session_token(user_id=eff_user_id)
 
         db_save_user_oauth(
             user_id=eff_user_id,
@@ -1773,6 +1812,7 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
             refresh_token=refresh_token,
             token_expiry=token_expiry,
         )
+        auth_token = db_create_session_token(user_id=eff_user_id)
 
         safe_email_html = html.escape(user_email)
         js_payload = json.dumps({
@@ -1780,7 +1820,7 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
             "token": auth_token,
             "user": logged_in_user,
             "email": user_email,
-        })
+        }).replace("<", "\\u003c")
 
         return HTMLResponse(f"""
         <!DOCTYPE html>
@@ -1803,7 +1843,7 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
           </script>
         </body>
         </html>
-        """)
+        """, headers={"Cache-Control": "no-store"})
     except Exception as e:
         safe_exc = html.escape(str(e))
         return HTMLResponse(f"<html><body><h3>Error during Google connection: {safe_exc}</h3></body></html>")
@@ -1813,9 +1853,8 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
 def google_auth_status(authorization: Optional[str] = Header(None)):
     """Check if the current user has connected their Gmail account."""
     user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else "guest"
     from db.models import db_get_user_oauth
-    record = db_get_user_oauth(user_id=user_id, provider="google")
+    record = db_get_user_oauth(user_id=user["id"], provider="google") if user else None
     oauth_ok, _, _ = _google_oauth_configured()
     return {
         "oauth_configured": oauth_ok,
@@ -1828,9 +1867,10 @@ def google_auth_status(authorization: Optional[str] = Header(None)):
 def google_auth_disconnect(authorization: Optional[str] = Header(None)):
     """Disconnect / unlink Gmail account for the authenticated user."""
     user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else "guest"
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in to disconnect Gmail.")
     from db.models import db_delete_user_oauth
-    deleted = db_delete_user_oauth(user_id=user_id, provider="google")
+    deleted = db_delete_user_oauth(user_id=user["id"], provider="google")
     return {"success": deleted}
 
 
@@ -1856,9 +1896,8 @@ def livekit_status():
 
 @app.get("/api/livekit/token")
 def livekit_token(
-    room: Optional[str] = None,
+    request: Request,
     session_id: Optional[str] = None,
-    identity: Optional[str] = None,
     name: Optional[str] = None,
     authorization: Optional[str] = Header(None),
 ):
@@ -1881,11 +1920,11 @@ def livekit_token(
         from db.models import db_get_user_oauth
         oauth_record = db_get_user_oauth(user_id=str(user_id))
         connected_email = oauth_record.get("email") if oauth_record else ""
-    bound_user_id = str(user_id) if user_id else "guest"
+    bound_user_id = str(user_id) if user_id else request.state.guest_user_id
 
-    room_name = room or f"voice-{uuid.uuid4().hex[:8]}"
+    room_name = f"voice-{secrets.token_urlsafe(18)}"
     effective_session_id = session_id or room_name
-    participant_id = identity or f"user-{uuid.uuid4().hex[:6]}"
+    participant_id = f"user-{secrets.token_urlsafe(18)}"
 
     metadata_dict = {
         "user_id": bound_user_id,
@@ -1924,14 +1963,14 @@ def livekit_token(
 # --- Chat History Endpoints ---
 @app.get("/api/history")
 def get_chat_history(
+    request: Request,
     session_id: Optional[str] = None,
     limit: int = 100,
     authorization: Optional[str] = Header(None),
 ):
     """Fetch chat history. If session_id is provided, returns turns for that chat.
     Otherwise returns grouped conversation sessions for the user."""
-    user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else "guest"
+    user_id = _request_user_id(request, authorization)
     if session_id:
         turns = db_get_session_turns(user_id=user_id, session_id=session_id)
         return {"success": True, "session_id": session_id, "turns": turns, "count": len(turns)}
@@ -1947,44 +1986,56 @@ def get_chat_history(
 
 
 @app.get("/api/history/{session_id}")
-def get_session_history(session_id: str, authorization: Optional[str] = Header(None)):
+def get_session_history(request: Request, session_id: str, authorization: Optional[str] = Header(None)):
     """Fetch all conversation turns for a specific chat session."""
-    user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else "guest"
+    user_id = _request_user_id(request, authorization)
     turns = db_get_session_turns(user_id=user_id, session_id=session_id)
     return {"success": True, "session_id": session_id, "turns": turns, "count": len(turns)}
 
 
 @app.delete("/api/history")
 def clear_chat_history(
+    request: Request,
     session_id: Optional[str] = None,
     authorization: Optional[str] = Header(None),
 ):
     """Clear chat history for the current user or session."""
-    user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else "guest"
+    user_id = _request_user_id(request, authorization)
+    session_ids = [session_id] if session_id else db_list_chat_session_ids(user_id)
+    for current_id in session_ids:
+        _clear_conversation_context(user_id, current_id)
     db_clear_chat_history(user_id=user_id, session_id=session_id)
     return {"success": True, "message": "History cleared successfully."}
 
 
 @app.delete("/api/history/{target_id}")
 @app.delete("/api/sessions/{target_id}")
-def delete_history_item(target_id: str, authorization: Optional[str] = Header(None)):
+def delete_history_item(request: Request, target_id: str, authorization: Optional[str] = Header(None)):
     """Delete a single turn or an entire chat session."""
-    user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else "guest"
+    user_id = _request_user_id(request, authorization)
     if target_id.startswith("hist-"):
         deleted = db_delete_chat_turn(turn_id=target_id, user_id=user_id)
     else:
+        _clear_conversation_context(user_id, target_id)
         deleted = db_delete_chat_session(user_id=user_id, session_id=target_id)
     return {"success": deleted}
 
 
+def _clear_conversation_context(user_id: str, session_id: str) -> None:
+    from agent.persistence import delete_thread_checkpoint
+
+    state_id = scoped_session_id(user_id, session_id)
+    if not delete_thread_checkpoint(state_id):
+        raise HTTPException(status_code=503, detail="Could not clear conversation state. Try again.")
+    clear_session(state_id)
+    redis_pop_confirmation(state_id)
+
+
 @app.post("/api/chat", response_model=ChatResponse)
-async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None)):
-    user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else (req.user_id or "guest")
-    sess_id = req.session_id or f"sess-{uuid.uuid4().hex[:8]}"
+async def chat_endpoint(req: ChatRequest, request: Request, authorization: Optional[str] = Header(None)):
+    user_id = _request_user_id(request, authorization)
+    sess_id = req.session_id or f"sess-{uuid.uuid4().hex}"
+    state_id = scoped_session_id(user_id, sess_id)
 
     llm_cfg = resolve_llm_config()
     raw_use_lg = os.environ.get("USE_LANGGRAPH", "").strip().lower()
@@ -2002,12 +2053,14 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
     t0 = time.time()
     url_tok = _CLIENT_HANDLES_URLS.set(True)
     try:
-        if use_lg:
+        await asyncio.to_thread(restore_saved_turns, user_id, sess_id, state_id)
+        classic_pending = await asyncio.to_thread(redis_get_confirmation, state_id)
+        if use_lg and not classic_pending:
             from agent.lc_agent import run_langgraph_turn
             lg_res = await asyncio.to_thread(
                 run_langgraph_turn,
                 message=req.message,
-                session_id=sess_id,
+                session_id=state_id,
                 user_id=user_id,
                 client_handles_urls=True,
             )
@@ -2019,48 +2072,15 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
             conf_data = lg_res.get("confirmation_data")
             exec_tools = lg_res.get("tool_calls_executed", [])
 
-            if os.environ.get("PYTEST_CURRENT_TEST"):
-                await asyncio.to_thread(
-                    db_save_chat_turn,
-                    user_id=user_id,
-                    session_id=sess_id,
-                    user_message=req.message,
-                    spoken_reply=spoken_txt,
-                    tool_calls=exec_tools,
-                    latency_ms=latency,
-                )
-            else:
-                asyncio.create_task(
-                    asyncio.to_thread(
-                        db_save_chat_turn,
-                        user_id=user_id,
-                        session_id=sess_id,
-                        user_message=req.message,
-                        spoken_reply=spoken_txt,
-                        tool_calls=exec_tools,
-                        latency_ms=latency,
-                    )
-                )
-
-            for tc in exec_tools:
-                if tc.get("tool") == "get_live_news" and isinstance(tc.get("result"), dict):
-                    n_res = tc["result"]
-                    await publish_realtime_update("NEWS_UPDATE", {
-                        "topic": n_res.get("topic", "top"),
-                        "fetched_at": n_res.get("fetched_at", ""),
-                        "news_items": n_res.get("news_items", []),
-                        "spoken": n_res.get("spoken", ""),
-                    })
-                elif tc.get("tool") == "web_search" and isinstance(tc.get("result"), dict) and (
-                    is_cricket_score_query(req.message) or any(k in req.message.lower() for k in ["news", "headline", "score", "update"])
-                ):
-                    s_res = tc["result"]
-                    await publish_realtime_update("NEWS_UPDATE", {
-                        "topic": s_res.get("query", req.message),
-                        "fetched_at": datetime.now(timezone.utc).strftime("%H:%M UTC"),
-                        "news_items": s_res.get("results", []),
-                        "spoken": s_res.get("spoken", ""),
-                    })
+            await asyncio.to_thread(
+                db_save_chat_turn,
+                user_id=user_id,
+                session_id=sess_id,
+                user_message=req.message,
+                spoken_reply=spoken_txt,
+                tool_calls=exec_tools,
+                latency_ms=latency,
+            )
 
             return ChatResponse(
                 spoken_reply=spoken_txt,
@@ -2074,7 +2094,7 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
                 model=llm_cfg.get("model"),
             )
 
-        result = await process_user_turn(user_text=req.message, session_id=sess_id, user_id=user_id)
+        result = await process_user_turn(user_text=req.message, session_id=state_id, user_id=user_id)
 
         await asyncio.to_thread(
             db_save_chat_turn,
@@ -2086,7 +2106,7 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
             latency_ms=result.get("latency_ms", 0.0),
         )
 
-        res_dict = dict(result)
+        res_dict = {**result, "session_id": sess_id}
         res_dict["reply"] = result.get("spoken_reply", "")
         res_dict["needs_confirmation"] = result.get("confirmation_question") if result.get("requires_confirmation") else None
         return ChatResponse(**res_dict)
@@ -2095,16 +2115,18 @@ async def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(
 
 
 @app.post("/api/chat/confirm")
-async def chat_confirm_endpoint(req: ConfirmRequest, authorization: Optional[str] = Header(None)):
+async def chat_confirm_endpoint(req: ConfirmRequest, request: Request, authorization: Optional[str] = Header(None)):
     """Resume a paused confirmation flow (Redis HITL confirmation or LangGraph interrupt)."""
-    user = get_current_user_optional(authorization)
-    user_id = user["id"] if user else (req.user_id or "guest")
+    user_id = _request_user_id(request, authorization)
     sess_id = req.session_id
+    state_id = scoped_session_id(user_id, sess_id)
+    if (req.decision is None and req.approved is None) or (req.decision is not None and is_confirmed(req.decision) is None):
+        raise HTTPException(status_code=422, detail="Provide an explicit approval or cancellation.")
     confirm_text = req.decision or ("yes" if req.approved else "no")
 
     # 1. First check if Redis confirmation store has a pending action
-    if await asyncio.to_thread(redis_get_confirmation, sess_id):
-        result = await process_user_turn(user_text=confirm_text, session_id=sess_id, user_id=user_id)
+    if await asyncio.to_thread(redis_get_confirmation, state_id):
+        result = await process_user_turn(user_text=confirm_text, session_id=state_id, user_id=user_id)
         spoken_txt = result.get("spoken_reply", "")
         exec_tools = result.get("tool_calls_executed", [])
         await asyncio.to_thread(
@@ -2133,7 +2155,7 @@ async def chat_confirm_endpoint(req: ConfirmRequest, authorization: Optional[str
         lg_res = await asyncio.to_thread(
             resume_langgraph_turn,
             decision=confirm_text,
-            session_id=sess_id,
+            session_id=state_id,
             user_id=user_id,
             client_handles_urls=True,
         )
@@ -2171,27 +2193,25 @@ async def chat_confirm_endpoint(req: ConfirmRequest, authorization: Optional[str
                 "session_id": sess_id,
                 "status": "not_found",
             }
+        elif lg_res.get("status") == "in_progress":
+            return {"reply": lg_res["reply"], "spoken_reply": lg_res["spoken"], "session_id": sess_id,
+                    "status": "in_progress"}
     except Exception as exc:
         logger.warning(f"LangGraph resume exception: {exc}")
 
-    return {
-        "reply": "No pending action found for this session.",
-        "spoken_reply": "No pending action found for this session.",
-        "session_id": sess_id,
-        "status": "not_found",
-    }
+    raise HTTPException(status_code=503, detail="Could not process the confirmation.")
 
 
 @app.post("/api/langgraph/chat")
-async def langgraph_chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None)):
+async def langgraph_chat_endpoint(req: ChatRequest, request: Request, authorization: Optional[str] = Header(None)):
     """Dedicated endpoint running conversational turns through the LangGraph agent."""
     req.use_langgraph = True
-    return await chat_endpoint(req, authorization)
+    return await chat_endpoint(req, request, authorization)
 
 
 # --- Screening, Tracing & Persistence Endpoints ---
 
-@app.get("/api/traces")
+@app.get("/api/traces", dependencies=[Depends(require_internal_key)])
 async def get_traces_endpoint(
     limit: int = 50,
     session_id: Optional[str] = None,
@@ -2209,7 +2229,7 @@ async def langsmith_status_endpoint():
     return get_langsmith_status()
 
 
-@app.get("/api/traces/{trace_id}")
+@app.get("/api/traces/{trace_id}", dependencies=[Depends(require_internal_key)])
 async def get_trace_endpoint(trace_id: str):
     """Retrieve full detail and timing for a specific trace span."""
     from agent.tracing import get_trace
@@ -2219,7 +2239,7 @@ async def get_trace_endpoint(trace_id: str):
     return tr
 
 
-@app.delete("/api/traces")
+@app.delete("/api/traces", dependencies=[Depends(require_internal_key)])
 async def clear_traces_endpoint():
     """Clear all stored traces."""
     from agent.tracing import clear_traces
@@ -2227,14 +2247,14 @@ async def clear_traces_endpoint():
     return {"success": ok}
 
 
-@app.get("/api/checkpoints")
+@app.get("/api/checkpoints", dependencies=[Depends(require_internal_key)])
 async def list_checkpoints_endpoint(limit: int = 50):
     """List recent persistent LangGraph checkpoints."""
     from agent.persistence import list_saved_threads
     return {"threads": list_saved_threads(limit=limit)}
 
 
-@app.get("/api/checkpoints/{session_id}")
+@app.get("/api/checkpoints/{session_id}", dependencies=[Depends(require_internal_key)])
 async def get_checkpoint_endpoint(session_id: str):
     """Get checkpoint state and pending interrupts for a thread."""
     from agent.persistence import get_checkpoint_state
@@ -2293,36 +2313,30 @@ async def publish_realtime_update(event_type: str, data: Dict[str, Any]) -> Dict
         if len(_LIVEKIT_METRICS_HISTORY) > 100:
             del _LIVEKIT_METRICS_HISTORY[:-100]
 
-    stale: List[asyncio.Queue] = []
     for q in list(_UPDATE_SUBSCRIBERS):
-        try:
-            q.put_nowait(event)
-        except Exception:
-            stale.append(q)
-    for q in stale:
-        _UPDATE_SUBSCRIBERS.discard(q)
+        if q.full():
+            q.get_nowait()
+        q.put_nowait(event)
     return event
 
 
 @app.get("/api/news")
 async def live_news_endpoint(topic: str = "top", limit: int = 5):
-    """Fetch real-time timestamped news headlines and broadcast update to subscribers."""
+    """Fetch real-time timestamped news headlines for the requesting client."""
     from agent.tools.search import get_live_news
     safe_limit = max(1, min(limit, 10))
-    res = await asyncio.to_thread(get_live_news, topic=topic, max_results=safe_limit)
-    await publish_realtime_update("NEWS_UPDATE", {
-        "topic": res.get("topic", topic),
-        "fetched_at": res.get("fetched_at", ""),
-        "news_items": res.get("news_items", []),
-        "spoken": res.get("spoken", ""),
-    })
-    return res
+    return await asyncio.to_thread(get_live_news, topic=topic, max_results=safe_limit)
 
 
-@app.post("/api/updates/publish")
+@app.post("/api/updates/publish", dependencies=[Depends(require_internal_key)])
 async def publish_update_endpoint(req: RealtimeUpdatePublishRequest):
-    """Receive real-time telemetry, news, or state updates from workers and fan out via SSE."""
-    ev = await publish_realtime_update(req.event_type, req.data)
+    """Publish anonymous voice pipeline metrics to the dashboard."""
+    if req.event_type != "METRICS_UPDATE":
+        raise HTTPException(status_code=422, detail="Only voice timing metrics can be published.")
+    timing_fields = ("eou_ms", "stt_ms", "llm_ttft_ms", "tts_ttfb_ms", "turn_latency_ms")
+    data = {field: req.data[field] for field in timing_fields
+            if type(req.data.get(field)) in (int, float) and 0 <= req.data[field] < math.inf}
+    ev = await publish_realtime_update(req.event_type, data)
     return {"success": True, "event": ev}
 
 
@@ -2521,13 +2535,22 @@ async def tts_endpoint(req: TTSRequest):
 # --- WebSocket Streaming Voice Channel ---
 @app.websocket("/ws/voice/{session_id}")
 async def voice_websocket(websocket: WebSocket, session_id: str, token: Optional[str] = None):
-    await websocket.accept()
-    logger.info(f"Voice WebSocket connected for session: {session_id}")
     auth_header = f"Bearer {token}" if token else websocket.headers.get("authorization")
-    ws_user = get_current_user_optional(auth_header)
-    ws_user_id = ws_user["id"] if ws_user else "guest"
+    try:
+        ws_user = get_current_user_optional(auth_header)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    guest_token = websocket.cookies.get(_GUEST_COOKIE, "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", guest_token):
+        guest_token = secrets.token_urlsafe(32)
+    turn_uid = ws_user["id"] if ws_user else _guest_user_id(guest_token)
+    state_id = scoped_session_id(turn_uid, session_id)
+    await websocket.accept()
+    logger.info("Voice WebSocket connected")
 
     try:
+        await asyncio.to_thread(restore_saved_turns, turn_uid, session_id, state_id)
         while True:
             data = await websocket.receive_text()
             payload = json.loads(data)
@@ -2539,8 +2562,7 @@ async def voice_websocket(websocket: WebSocket, session_id: str, token: Optional
 
             if msg_type == "text" or msg_type == "speech_final":
                 user_text = payload.get("text", "")
-                turn_uid = ws_user_id if ws_user_id != "guest" else (payload.get("user_id") or "guest")
-                result = await process_user_turn(user_text, session_id, user_id=turn_uid)
+                result = await process_user_turn(user_text, state_id, user_id=turn_uid)
                 await asyncio.to_thread(
                     db_save_chat_turn,
                     user_id=turn_uid,

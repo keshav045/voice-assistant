@@ -17,35 +17,32 @@ Runs all modular evaluation modules:
 14. Promotion Quality Gate
 """
 
-import json
 import os
 import sys
-import time
-from datetime import datetime, timezone
+import tempfile
 from typing import Any, Dict
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from evals.harness import EvalHarness
-from evals.eval_retriever import run_retriever_eval
-from evals.eval_retriever_with_reranker import run_reranker_eval
-from evals.eval_generator import run_generator_eval
-from evals.eval_latency import run_latency_eval
-from evals.eval_cost import run_cost_eval
-from evals.eval_leakage import run_leakage_eval
-from evals.eval_ops import run_ops_eval
-from evals.eval_rag_pipeline import run_rag_pipeline_eval
-from evals.eval_reliability import run_reliability_eval
-from evals.eval_safety import run_safety_eval
-from evals.eval_scope import run_scope_eval
-from evals.eval_toxicity import run_toxicity_eval
-from evals.eval_application import run_application_eval
-from evals.promote import check_promotion_readiness
-
-
 def run_full_suite() -> Dict[str, Any]:
+    from evals.harness import EvalHarness
+    from evals.eval_retriever import run_retriever_eval
+    from evals.eval_retriever_with_reranker import run_reranker_eval
+    from evals.eval_generator import run_generator_eval
+    from evals.eval_latency import run_latency_eval
+    from evals.eval_cost import run_cost_eval
+    from evals.eval_leakage import run_leakage_eval
+    from evals.eval_ops import run_ops_eval
+    from evals.eval_rag_pipeline import run_rag_pipeline_eval
+    from evals.eval_reliability import run_reliability_eval
+    from evals.eval_safety import run_safety_eval
+    from evals.eval_scope import run_scope_eval
+    from evals.eval_toxicity import run_toxicity_eval
+    from evals.eval_application import run_application_eval
+    from evals.promote import check_promotion_readiness
+
     print("=" * 80)
     print("  NEXUS AI ASSISTANT — MASTER MODULAR EVALUATION SUITE")
     print("=" * 80)
@@ -88,11 +85,16 @@ def run_full_suite() -> Dict[str, Any]:
     print()
 
     # Promotion Gate
-    promoted = check_promotion_readiness(report)
+    check_promotion_readiness(report)
 
     return report
 
 
 if __name__ == "__main__":
-    report = run_full_suite()
+    with tempfile.TemporaryDirectory(prefix="nexus_eval_") as directory:
+        os.environ["NEXUS_TEST_DB_PATH"] = os.path.join(directory, "evaluation.db")
+        os.environ["NEXUS_TEST_CHECKPOINTS_DB_PATH"] = os.path.join(directory, "checkpoints.sqlite")
+        os.environ["NEXUS_TEST_USE_FAKEREDIS"] = "1"
+        os.environ["NEXUS_TEST_ALLOW_CLOUD"] = "0"
+        report = run_full_suite()
     sys.exit(0 if report["summary"]["failed_tests"] == 0 else 1)

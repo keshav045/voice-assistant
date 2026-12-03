@@ -129,6 +129,8 @@ def test_health_probes():
     d2 = r2.json()
     assert d2["status"] == "healthy"
     assert d2["database"] == "ok"
+    with patch("agent.main.redis_health_check", return_value={"connected": False, "backend": "redis"}):
+        assert client.get("/health").status_code == 503
 
 
 def test_session_grouped_history_endpoints():
@@ -247,5 +249,41 @@ def test_google_oauth_placeholder_rejection_and_valid_url(monkeypatch):
     assert url_res2["configured"] is True
     assert "gmail.send" in url_res2["url"]
     assert "gmail.readonly" in url_res2["url"]
+
+
+def test_google_oauth_requires_single_use_browser_state(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    import httpx
+    from fastapi.testclient import TestClient
+    from agent.main import app
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-id.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+    client = TestClient(app)
+    consent = client.get("/api/auth/google/url").json()
+    state = parse_qs(urlsplit(consent["url"]).query)["state"][0]
+    callback = "/api/auth/google/callback"
+    params = {"state": state, "code": "test-code"}
+    with patch("httpx.post", return_value=httpx.Response(200, json={"access_token": "test-token"})) as exchange:
+        assert TestClient(app).get(callback, params=params).status_code == 400
+        exchange.assert_not_called()
+        userinfo = {"id": uuid.uuid4().hex, "email": f"{uuid.uuid4().hex}@example.com", "verified_email": True}
+        with patch("httpx.get", return_value=httpx.Response(200, json=userinfo)):
+            assert client.get(callback, params=params).status_code == 200
+        assert client.get(callback, params=params).status_code == 400
+        exchange.assert_called_once()
+
+
+def test_chat_history_isolated_between_browsers_with_same_chat_id():
+    from fastapi.testclient import TestClient
+    from agent.main import app
+
+    alice, bob = TestClient(app), TestClient(app)
+    session_id = uuid.uuid4().hex
+    payload = {"message": "hello", "session_id": session_id, "use_langgraph": False}
+    assert alice.post("/api/chat", json=payload).status_code == 200
+    assert alice.get(f"/api/history/{session_id}").json()["count"] == 1
+    assert bob.get(f"/api/history/{session_id}").json()["count"] == 0
+    assert alice.post("/api/chat", json=payload, headers={"Authorization": "Bearer invalid"}).status_code == 401
 
 

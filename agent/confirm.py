@@ -5,7 +5,7 @@ from typing import Any, Dict, Optional
 
 GATED_TOOLS = {"create_event", "send_email", "delete_task"}
 
-AFFIRMATIVE_WORDS = ["yes", "yeah", "yep", "sure", "confirm", "confirmed", "proceed", "do it", "go ahead", "send it", "book it", "please"]
+AFFIRMATIVE_WORDS = ["yes", "yeah", "yep", "sure", "confirm", "confirmed", "proceed", "do it", "go ahead", "send it", "book it"]
 NEGATIVE_WORDS = ["no", "nope", "cancel", "cancelled", "don't", "stop", "nevermind", "abort", "wait", "do not"]
 
 

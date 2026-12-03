@@ -206,8 +206,10 @@ def test_export_session_bundle():
 # 5. FastAPI Endpoints Tests
 # ---------------------------------------------------------------------------
 
-def test_fastapi_traces_endpoints(client):
-    res = client.get("/api/traces?limit=10")
+def test_fastapi_traces_endpoints(client, monkeypatch):
+    monkeypatch.setenv("NEXUS_INTERNAL_API_KEY", "test-internal-key")
+    assert client.get("/api/traces?limit=10").status_code == 403
+    res = client.get("/api/traces?limit=10", headers={"X-Nexus-Internal-Key": "test-internal-key"})
     assert res.status_code == 200
     assert "traces" in res.json()
 

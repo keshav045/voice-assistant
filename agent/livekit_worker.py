@@ -82,6 +82,7 @@ class LiveKitSessionState:
     session_id: str = ""
     current_turn_tools: list[dict] = field(default_factory=list)
     last_user_transcript: str = ""
+    transcript_revision: int = 0
     launched_in_turn: set[str] = field(default_factory=set)
     prefetched_spoken_reply: Optional[str] = None
 
@@ -126,11 +127,15 @@ def _resolve_backend_publish_url() -> str:
 
 
 async def _push_backend_update(event_type: str, data: dict) -> None:
-    """Forward real-time telemetry, news, or state events to the FastAPI SSE bus."""
+    """Forward voice timings to the FastAPI SSE bus when the internal API is enabled."""
+    key = os.environ.get("NEXUS_INTERNAL_API_KEY", "").strip()
+    if not key:
+        return
     url = _resolve_backend_publish_url()
     try:
         client = _get_backend_client()
-        await client.post(url, json={"event_type": event_type, "data": data})
+        await client.post(url, headers={"X-Nexus-Internal-Key": key},
+                          json={"event_type": event_type, "data": data})
     except Exception:
         pass
 
@@ -145,7 +150,7 @@ async def _broadcast_client_action(action_type: str, data: dict) -> None:
         except Exception as e:
             logger.debug(f"Could not publish data action to room: {e}")
 
-    if action_type in {"METRICS_UPDATE", "AGENT_STATE", "NEWS_UPDATE", "ESCALATION_EVENT", "CONSENT_UPDATE"}:
+    if action_type == "METRICS_UPDATE":
         asyncio.create_task(_push_backend_update(action_type, data))
 
 
@@ -623,6 +628,8 @@ async def send_email(to: str, description: str, recipient_name: str = "", sender
         return f"I could not verify the email address '{raw_to}'. Please repeat or spell out the exact recipient email address."
 
     try:
+        if not await ActionConsentTask(f"send the email to {norm_to} with this message: {description}"):
+            return "I cancelled the email."
         eff_sender = sender_name or _get_active_user_name_fast(state.user_id)
         res = await asyncio.to_thread(
             email.send_email,
@@ -709,6 +716,8 @@ async def delete_task(task_id: str) -> str:
     """Delete a task permanently by ID or title."""
     state = _get_lk_state()
     try:
+        if not await ActionConsentTask(f"delete task {task_id}"):
+            return "I cancelled the task deletion."
         res = await asyncio.to_thread(tasks.delete_task, task_id=task_id, user_id=state.user_id)
         state.current_turn_tools.append({"tool": "delete_task", "args": {"task_id": task_id}, "result": res})
         return res.get("spoken") or f"Deleted task {task_id}."
@@ -745,6 +754,12 @@ async def create_event(title: str, start: str, end: str = "") -> str:
     """Schedule a calendar event."""
     state = _get_lk_state()
     try:
+        preview = await asyncio.to_thread(calendar.create_event, title=title, start=start, end=end or None,
+                                          user_id=state.user_id, dry_run=True)
+        if not preview["success"]:
+            return preview["spoken"]
+        if not await ActionConsentTask(f"schedule {title} from {preview['event']['start']} to {preview['event']['end']}"):
+            return "I cancelled the calendar booking."
         res = await asyncio.to_thread(calendar.create_event, title=title, start=start, end=end or None, user_id=state.user_id)
         state.current_turn_tools.append({"tool": "create_event", "args": {"title": title, "start": start, "end": end}, "result": res})
         return res.get("spoken") or f"Scheduled {title}."
@@ -781,7 +796,7 @@ async def draft_reply(id: str = "", instructions: str = "") -> str:
     """Draft an email reply without sending it."""
     state = _get_lk_state()
     try:
-        res = await asyncio.to_thread(email.draft_reply, id=id or None, instructions=instructions or None)
+        res = await asyncio.to_thread(email.draft_reply, id=id or None, instructions=instructions or None, user_id=state.user_id)
         state.current_turn_tools.append({"tool": "draft_reply", "args": {"id": id, "instructions": instructions}, "result": res})
         return res.get("spoken") or "Created draft reply."
     except Exception as e:
@@ -889,6 +904,7 @@ class ActionConsentTask(AgentTask[bool]):
 
     def __init__(self, action_summary: str, chat_ctx: Optional[llm.ChatContext] = None):
         self._action_summary = action_summary
+        self._initial_revision = _get_lk_state().transcript_revision
         super().__init__(
             instructions=(
                 f"Ask the user to verbally confirm this action: {action_summary}. "
@@ -903,9 +919,15 @@ class ActionConsentTask(AgentTask[bool]):
         )
 
     @llm.function_tool
-    async def confirm_action(self) -> None:
+    async def confirm_action(self) -> Optional[str]:
         """Call when the user approves the action."""
+        from agent.confirm import is_confirmed
+
+        state = _get_lk_state()
+        if state.transcript_revision <= self._initial_revision or is_confirmed(state.last_user_transcript) is not True:
+            return "Wait for the user's explicit confirmation."
         self.complete(True)
+        return None
 
     @llm.function_tool
     async def decline_action(self) -> None:
@@ -1177,11 +1199,20 @@ class NexusVoiceAgent(Agent):
                 from agent.lc_agent import resume_langgraph_turn, run_langgraph_turn
                 from agent.persistence import get_checkpoint_state
 
-                room_name = state.session_id or (getattr(state.room, "name", "") if state.room else "")
-                lg_sess_id = f"lk-{room_name}" if room_name else f"lk-{state.user_id}"
+                from agent.session import restore_saved_turns, scoped_session_id
+
+                voice_session_id = state.session_id or (getattr(state.room, "name", "") if state.room else "voice")
+                lg_sess_id = scoped_session_id(state.user_id, voice_session_id)
+                await asyncio.to_thread(restore_saved_turns, state.user_id, voice_session_id, lg_sess_id)
                 chk = await asyncio.to_thread(get_checkpoint_state, lg_sess_id)
                 await _emit_agent_progress("retrieving", "Retrieving answer...")
-                if chk.get("has_pending_interrupt"):
+                if chk.get("has_interrupt"):
+                    from agent.confirm import is_confirmed
+
+                    if is_confirmed(user_text) is None:
+                        pending = chk["interrupts"][0]
+                        yield pending.get("prompt", "Please say yes or no.") if isinstance(pending, dict) else str(pending)
+                        return
                     lg_res = await asyncio.to_thread(
                         resume_langgraph_turn,
                         decision=user_text,
@@ -1544,12 +1575,6 @@ async def entrypoint(ctx: JobContext):
                 session_id = str(meta["session_id"])
         except Exception:
             pass
-    if user_id == "guest" and participant.identity:
-        if participant.identity.startswith("user-"):
-            user_id = participant.identity.replace("user-", "", 1)
-        elif not participant.identity.startswith("guest-"):
-            user_id = participant.identity
-
     lk_state.user_id = user_id
     lk_state.session_id = session_id
     logger.info(f"LiveKit session bound to user_id={lk_state.user_id}, session_id={lk_state.session_id}")
@@ -1692,6 +1717,7 @@ async def entrypoint(ctx: JobContext):
         lk_state.launched_in_turn.clear()
         in_res = screen_input(transcript, user_id=lk_state.user_id)
         lk_state.last_user_transcript = in_res.sanitized_text or transcript
+        lk_state.transcript_revision += 1
         if in_res.passed:
             _maybe_launch_app_from_speech(lk_state.last_user_transcript)
         asyncio.create_task(_emit_agent_progress("thinking", "Thinking..."))

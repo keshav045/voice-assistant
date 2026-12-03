@@ -21,6 +21,7 @@ from pathlib import Path
 _GOLDEN_TMP_DIR = tempfile.mkdtemp(prefix="nexus_golden_")
 _GOLDEN_DB_PATH = os.path.join(_GOLDEN_TMP_DIR, "golden_voice_assistant.db")
 os.environ["NEXUS_TEST_DB_PATH"] = _GOLDEN_DB_PATH
+os.environ["NEXUS_TEST_USE_FAKEREDIS"] = "1"
 os.environ["NEXUS_DISABLE_DESKTOP_SIDE_EFFECTS"] = "1"
 
 HERE = Path(__file__).parent
@@ -156,7 +157,7 @@ async def async_main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--category")
     ap.add_argument("--id")
-    ap.add_argument("--my-email", default="keshavagarwal7793@gmail.com")
+    ap.add_argument("--my-email", default="you@example.com")
     ap.add_argument("--delay", type=float, default=0.2, help="seconds between tests")
     a = ap.parse_args()
 
@@ -221,13 +222,14 @@ async def async_main():
             s[0] += r["pass"]; s[1] += 1
         for k, (p, n) in by_cat.items():
             print(f"  {k:24s} {p}/{n}")
+        return 0 if results and passed == len(results) else 1
     finally:
         shutil.rmtree(_GOLDEN_TMP_DIR, ignore_errors=True)
 
 
 def main():
-    asyncio.run(async_main())
+    return asyncio.run(async_main())
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

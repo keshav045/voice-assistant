@@ -37,10 +37,8 @@ _CAPTURED_TOOL_RESULTS: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] =
 
 
 def _resolve_uid(explicit_uid: Optional[str]) -> str:
-    clean = (explicit_uid or "").strip()
-    if clean and clean != "guest":
-        return clean
-    return _CURRENT_USER_ID.get("guest") or "guest"
+    bound_user = _CURRENT_USER_ID.get(None)
+    return bound_user or (explicit_uid or "").strip() or "guest"
 
 
 def _capture_result(tool_name: str, args: Dict[str, Any], result: Dict[str, Any]) -> None:
@@ -283,7 +281,8 @@ def summarize_email(id: str = "") -> str:
 def draft_reply(id: str = "", instructions: str = "", points: str = "") -> str:
     """Create a draft email reply without sending it."""
     try:
-        res = email_impl.draft_reply(id=id or None, instructions=instructions or None, points=points or None)
+        res = email_impl.draft_reply(id=id or None, instructions=instructions or None, points=points or None,
+                                     user_id=_resolve_uid(None))
         return res.get("spoken") or "Draft created."
     except Exception as e:
         return f"Error drafting reply: {e}"

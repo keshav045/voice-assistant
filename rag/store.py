@@ -98,12 +98,28 @@ def add_doc_chunk(
 def delete_doc_chunks_for_file(file_name: str, user_id: Optional[str] = None) -> int:
     """Remove existing chunks for a filename before re-ingesting to avoid duplicates."""
     with get_db_connection() as conn:
-        if user_id:
-            cur = conn.execute("DELETE FROM doc_chunks WHERE file = ? AND user_id = ?", (file_name, user_id))
-        else:
-            cur = conn.execute("DELETE FROM doc_chunks WHERE file = ?", (file_name,))
+        cur = conn.execute("DELETE FROM doc_chunks WHERE file = ? AND user_id = ?", (file_name, user_id or "guest"))
         conn.commit()
         return cur.rowcount
+
+
+def replace_doc_chunks_for_file(file_name: str, chunks: List[str], user_id: Optional[str] = None) -> int:
+    """Replace one owner's document in a single transaction after computing all embeddings."""
+    uid = user_id or "guest"
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [
+        (f"chunk-{uuid.uuid4().hex}", uid, file_name, f"Part {index}", text, json.dumps(compute_embedding(text)), now)
+        for index, text in enumerate(chunks, 1)
+    ]
+    with get_db_connection() as conn:
+        conn.execute("DELETE FROM doc_chunks WHERE file = ? AND user_id = ?", (file_name, uid))
+        for row in rows:
+            conn.execute(
+                "INSERT INTO doc_chunks (id, user_id, file, section, text, embedding, modified_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)", row,
+            )
+        conn.commit()
+    return len(rows)
 
 
 def search_doc_chunks(
@@ -117,13 +133,10 @@ def search_doc_chunks(
     results = []
 
     with get_db_connection() as conn:
-        if user_id:
-            cur = conn.execute(
-                "SELECT id, file, section, text, embedding, modified_at FROM doc_chunks WHERE user_id = ? OR user_id = 'guest'",
-                (user_id,),
-            )
-        else:
-            cur = conn.execute("SELECT id, file, section, text, embedding, modified_at FROM doc_chunks")
+        cur = conn.execute(
+            "SELECT id, file, section, text, embedding, modified_at FROM doc_chunks WHERE user_id = ?",
+            (user_id or "guest",),
+        )
         rows = cur.fetchall()
 
     q_tokens = [t for t in _tokenize(query) if t not in STOP_WORDS]

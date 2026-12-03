@@ -326,6 +326,9 @@ def init_db(force: bool = False) -> None:
                         "WHERE table_schema = 'public' AND table_name = 'tasks' AND column_name = 'seq'"
                     ).fetchone()
                     if has_seq:
+                        _ensure_column(conn, "users", "google_subject", "TEXT")
+                        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_subject ON users(google_subject)")
+                        conn.commit()
                         return
         except Exception:
             pass
@@ -334,6 +337,8 @@ def init_db(force: bool = False) -> None:
         schema_sql = f.read()
     with get_db_connection() as conn:
         conn.executescript(schema_sql)
+        _ensure_column(conn, "users", "google_subject", "TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_subject ON users(google_subject)")
         _ensure_column(conn, "tasks", "user_id", "TEXT NOT NULL DEFAULT 'guest'")
         _ensure_column(conn, "tasks", "priority", "TEXT NOT NULL DEFAULT 'medium'")
         _ensure_column(conn, "memory_facts", "user_id", "TEXT NOT NULL DEFAULT 'guest'")
@@ -813,31 +818,55 @@ def db_create_user(username: str, password: str, email: Optional[str] = None) ->
         return None
 
 
-def db_get_or_create_google_user(email: str, name: Optional[str] = None) -> Dict[str, Any]:
-    """Get existing user by email or register a new user from Google OAuth."""
-    clean_e = (email or "").strip().lower()
-    if not clean_e:
-        clean_e = "user@example.com"
-    existing = db_get_user_by_username(clean_e)
-    if existing:
-        return {"id": existing["id"], "username": existing["username"], "email": existing.get("email") or clean_e}
+def db_get_or_create_google_user(
+    email: str, subject: str, name: Optional[str] = None, user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Use Google's verified account ID for sign-in. Link existing accounts through authenticated consent."""
+    clean_email = email.strip().lower()
+    if not clean_email or not subject:
+        raise ValueError("A verified Google email and account ID are required.")
 
-    base_u = (name or clean_e.split("@")[0]).strip().lower().replace(" ", "")
-    base_u = re.sub(r"[^a-z0-9_]", "", base_u) or "user"
-    candidate_u = base_u
-    suffix = 1
-    while db_get_user_by_username(candidate_u):
-        candidate_u = f"{base_u}{suffix}"
-        suffix += 1
+    with get_db_connection() as conn:
+        fields = "id, username, email, created_at"
+        linked = conn.execute(f"SELECT {fields} FROM users WHERE google_subject = ?", (subject,)).fetchone()
+        if linked:
+            return dict(linked) if user_id is None or linked["id"] == user_id else None
 
-    random_pwd = secrets.token_urlsafe(24)
-    user = db_create_user(username=candidate_u, password=random_pwd, email=clean_e)
-    if user:
-        return user
-    found = db_get_user_by_username(clean_e)
-    if found:
-        return {"id": found["id"], "username": found["username"], "email": found.get("email") or clean_e}
-    return {"id": f"usr-{uuid.uuid4().hex[:8]}", "username": candidate_u, "email": clean_e}
+        if user_id is None:
+            # Migrate users already linked to the same verified address before account IDs were stored.
+            legacy = conn.execute(
+                "SELECT DISTINCT u.id FROM users u JOIN user_oauth_tokens t ON t.user_id = u.id "
+                "WHERE u.email = ? AND t.email = ? AND t.provider = 'google' AND u.google_subject IS NULL",
+                (clean_email, clean_email),
+            ).fetchall()
+            if len(legacy) == 1:
+                user_id = legacy[0]["id"]
+
+        if user_id is not None:
+            try:
+                row = conn.execute(
+                    f"UPDATE users SET google_subject = ? WHERE id = ? AND google_subject IS NULL RETURNING {fields}",
+                    (subject, user_id),
+                ).fetchone()
+                conn.commit()
+                return dict(row) if row else None
+            except _integrity_errors():
+                conn.rollback()
+                return None
+
+        base = re.sub(r"[^a-z0-9_]", "", (name or clean_email.split("@")[0]).lower())[:40] or "user"
+        new_id = f"usr-{uuid.uuid4().hex}"
+        username = base if not conn.execute("SELECT 1 FROM users WHERE username = ?", (base,)).fetchone() else f"{base}_{new_id[-8:]}"
+        now = datetime.now(timezone.utc).isoformat()
+        row = conn.execute(
+            "INSERT INTO users (id, username, email, password_hash, created_at, google_subject) "
+            f"VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING {fields}",
+            (new_id, username, clean_email, hash_password(secrets.token_urlsafe(24)), now, subject),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(f"SELECT {fields} FROM users WHERE google_subject = ?", (subject,)).fetchone()
+        conn.commit()
+        return dict(row) if row else None
 
 
 def db_get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
@@ -953,6 +982,13 @@ def db_clear_chat_history(user_id: str, session_id: Optional[str] = None) -> boo
             cur = conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
         conn.commit()
         return cur.rowcount > 0
+
+
+def db_list_chat_session_ids(user_id: str) -> List[str]:
+    with get_db_connection() as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT DISTINCT session_id FROM chat_history WHERE user_id = ?", (user_id,),
+        ).fetchall()]
 
 
 def db_delete_chat_turn(turn_id: str, user_id: str) -> bool:

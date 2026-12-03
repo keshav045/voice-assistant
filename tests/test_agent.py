@@ -10,11 +10,13 @@ Covers:
 """
 
 import os
+import sys
 import uuid
 import pytest
 import yaml
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 # Set test environment to isolated temporary directory
 TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"nexus_test_{uuid.uuid4().hex[:6]}.db")
@@ -132,7 +134,23 @@ def test_confirmation_response_parser():
     assert is_confirmed("what time is it?") is None
 
 
-def test_tools_execution():
+@pytest.fixture
+def offline_search(monkeypatch):
+    class SearchProvider:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def text(self, query, **_):
+            return [{"title": query, "body": "Sample search result.", "href": "https://example.com/result"}]
+
+    monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=SearchProvider))
+    monkeypatch.setattr("agent.tools.search._fetch_google_news_rss", lambda *_, **__: [])
+
+
+def test_tools_execution(offline_search):
     """Test direct execution of each tool registered."""
     # Current time
     t_res = get_current_time("Asia/Kolkata")
@@ -191,7 +209,7 @@ def test_rag_vector_store():
 
 
 @pytest.mark.asyncio
-async def test_scenarios_from_yaml():
+async def test_scenarios_from_yaml(offline_search):
     """Execute direct conversational scenarios against process_user_turn."""
     yaml_path = Path(__file__).parent / "scenarios.yaml"
     assert yaml_path.exists(), "tests/scenarios.yaml must exist per project plan"

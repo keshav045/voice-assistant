@@ -14,6 +14,11 @@ MAX_FULL_MESSAGES = 10
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 
+def scoped_session_id(user_id: str, session_id: str) -> str:
+    """Keep externally supplied conversation IDs inside the caller's account."""
+    return json.dumps([user_id, session_id], separators=(",", ":"))
+
+
 def _session_key(session_id: str) -> str:
     return f"nexus:session:{session_id}"
 
@@ -21,6 +26,24 @@ def _session_key(session_id: str) -> str:
 def _save_session(session_id: str, sess: Dict[str, Any]) -> None:
     client = get_redis_client()
     client.setex(_session_key(session_id), SESSION_TTL_SECONDS, json.dumps(sess))
+
+
+def restore_saved_turns(user_id: str, chat_id: str, session_id: str) -> None:
+    """Repopulate a user's expired or upgraded conversation cache from saved chat turns."""
+    from db.models import db_list_chat_history
+
+    client = get_redis_client()
+    key = _session_key(session_id)
+    if client.exists(key):
+        return
+    turns = db_list_chat_history(user_id=user_id, session_id=chat_id, limit=MAX_FULL_MESSAGES)
+    messages = []
+    for turn in reversed(turns):
+        messages.append({"role": "user", "content": turn["user_message"]})
+        messages.append({"role": "assistant", "content": turn["spoken_reply"]})
+    if messages:
+        state = {"messages": messages, "summary": None, "last_access": time.time()}
+        client.set(key, json.dumps(state), ex=SESSION_TTL_SECONDS, nx=True)
 
 
 def get_session(session_id: str) -> Dict[str, Any]:

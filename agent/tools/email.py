@@ -61,6 +61,9 @@ def _get_smtp_creds(
         except Exception:
             pass
 
+    if user_id and user_id != "guest":
+        return "", ""
+
     if "PYTEST_CURRENT_TEST" not in os.environ:
         try:
             from dotenv import load_dotenv
@@ -1051,12 +1054,20 @@ def draft_reply(
     to: Optional[str] = None,
     subject: Optional[str] = None,
     body: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a draft without sending."""
     draft_id = f"draft-{uuid.uuid4().hex[:6]}"
-    matched_msg = _SAMPLE_EMAILS.get(id) if id else None
-    target_to = to or (matched_msg["sender"] if matched_msg else id) or "recipient@example.com"
-    default_subj = f"Re: {matched_msg['subject']}" if matched_msg else "Re: Golden Test Update"
+    if not to and id and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", id.strip()):
+        to = id.strip()
+    matched_msg = None
+    if not to:
+        result = summarize_email(id=id, user_id=user_id)
+        if not result.get("success"):
+            return result
+        matched_msg = result["email"]
+    target_to = to or matched_msg["sender"]
+    default_subj = f"Re: {matched_msg['subject']}" if matched_msg else "Reply"
     content = body or instructions or points or "Thank you for the update."
     draft = {
         "id": draft_id,

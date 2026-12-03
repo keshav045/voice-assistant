@@ -35,3 +35,5 @@ fakeredis>=2.26.0
 langsmith>=0.1.0
 ddgs>=9.16.0
 tzdata>=2024.1
+pypdf>=5.0
+sounddevice>=0.5

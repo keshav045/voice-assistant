@@ -116,10 +116,8 @@ def redis_get_confirmation(session_id: str) -> Optional[Dict[str, Any]]:
 
 def redis_pop_confirmation(session_id: str) -> Optional[Dict[str, Any]]:
     """Atomically read and delete pending HITL confirmation state."""
-    data = redis_get_confirmation(session_id)
-    if data is not None:
-        get_redis_client().delete(f"nexus:confirm:{session_id}")
-    return data
+    raw = get_redis_client().getdel(f"nexus:confirm:{session_id}")
+    return json.loads(raw) if raw else None
 
 
 # --- Fast Memory Facts & Task List Cache ---

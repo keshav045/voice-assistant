@@ -11,9 +11,11 @@ let audioOutputEnabled = true;
 let currentAuthTab = "login";
 let authToken = localStorage.getItem("nexus_auth_token") || "";
 let currentUser = null;
-let currentSessionId = "web-" + Math.random().toString(36).substring(2, 9);
+let currentSessionId = newChatId();
+let chatViewVersion = 0;
 let mobileSidebarOpen = false;
 let currentAudio = null;
+let audioRequestVersion = 0;
 let isSpeaking = false;
 
 // --- Initialization ---
@@ -66,7 +68,8 @@ let _activeStatusStage = "";
 let _activeStatusDetail = "";
 
 async function fetchJsonWithRetry(url, fetchOptions = {}, retryOptions = {}) {
-  const maxRetries = Number.isInteger(retryOptions.maxRetries) ? retryOptions.maxRetries : 2;
+  const canRetry = ["GET", "HEAD"].includes((fetchOptions.method || "GET").toUpperCase());
+  const maxRetries = canRetry ? (retryOptions.maxRetries ?? 2) : 0;
   const retryDelayMs = retryOptions.retryDelayMs || 2500;
   const onRetry = typeof retryOptions.onRetry === "function" ? retryOptions.onRetry : null;
 
@@ -97,7 +100,7 @@ async function fetchJsonWithRetry(url, fetchOptions = {}, retryOptions = {}) {
       throw new Error(`Invalid server response (HTTP ${res.status}): ${trimmed.slice(0, 80)}`);
     }
 
-    if (!res.ok && (!parsed || typeof parsed !== "object" || parsed.success === undefined)) {
+    if (!res.ok) {
       throw new Error(parsed?.detail || parsed?.error || parsed?.message || `Server returned HTTP ${res.status}`);
     }
     return parsed;
@@ -431,7 +434,7 @@ async function handleAuthSubmit(event) {
     closeAuthModal();
 
     // Reload search history for this newly signed-in user
-    loadHistory();
+    startNewChat();
 
   } catch (err) {
     showAuthError("Network error. Please try again.");
@@ -453,17 +456,18 @@ async function logoutUser() {
   currentUser = null;
   localStorage.removeItem("nexus_auth_token");
   updateAuthUI(null);
-  loadHistory();
+  startNewChat();
 }
 
 // --- History Management (Left Sidebar: Grouped by Conversation Session) ---
 async function loadHistory() {
+  const token = authToken;
   try {
     const headers = {};
-    if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+    if (token) headers["Authorization"] = `Bearer ${token}`;
     const res = await fetch("/api/history", { headers });
     const data = await res.json();
-    if (data.success) {
+    if (token === authToken && data.success) {
       const sessions = data.sessions || [];
       renderHistory(sessions);
       updateHistoryCountBadge(sessions.length);
@@ -507,7 +511,7 @@ function renderHistory(sessions) {
       : "bg-surface-container-low/70 hover:bg-surface-container-low border-surface-container hover:border-surface-container-high";
 
     return `
-      <div class="group relative flex items-center justify-between p-2.5 rounded-xl border transition-all cursor-pointer ${activeClasses}" onclick="openChatSession('${session.session_id}')">
+      <div class="group relative flex items-center justify-between p-2.5 rounded-xl border transition-all cursor-pointer ${activeClasses}" data-session-id="${escapeHtml(session.session_id)}">
         <div class="flex items-start gap-2.5 min-w-0 flex-1 pr-1">
           <span class="material-symbols-outlined text-primary text-[18px] shrink-0 mt-0.5">chat_bubble_outline</span>
           <div class="flex flex-col min-w-0 flex-1">
@@ -522,12 +526,17 @@ function renderHistory(sessions) {
           </div>
         </div>
 
-        <button onclick="deleteChatSession('${session.session_id}', event)" class="opacity-0 group-hover:opacity-100 p-1 text-on-surface-variant hover:text-red-600 rounded-lg hover:bg-red-50 transition-all shrink-0" title="Delete conversation">
+        <button class="opacity-0 group-hover:opacity-100 p-1 text-on-surface-variant hover:text-red-600 rounded-lg hover:bg-red-50 transition-all shrink-0" title="Delete conversation">
           <span class="material-symbols-outlined text-[15px]">delete</span>
         </button>
       </div>
     `;
   }).join("");
+  container.querySelectorAll("[data-session-id]").forEach(row => {
+    const id = row.dataset.sessionId;
+    row.addEventListener("click", () => openChatSession(id));
+    row.querySelector("button").addEventListener("click", event => deleteChatSession(id, event));
+  });
 }
 
 async function openChatSession(sessionId) {
@@ -539,16 +548,16 @@ async function openChatSession(sessionId) {
     return;
   }
 
-  stopSpeaking();
-  currentSessionId = sessionId;
+  const version = setChatSession(sessionId);
+  const container = document.getElementById("chat-messages");
+  if (container) container.innerHTML = "";
 
   try {
     const headers = {};
     if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
-    const res = await fetch(`/api/history/${sessionId}`, { headers });
-    const data = await res.json();
+    const data = await fetchJsonWithRetry(`/api/history/${encodeURIComponent(sessionId)}`, { headers });
+    if (version !== chatViewVersion) return;
 
-    const container = document.getElementById("chat-messages");
     if (container && data.success && data.turns) {
       container.innerHTML = "";
       if (data.turns.length === 0) {
@@ -591,7 +600,7 @@ async function deleteChatSession(sessionId, event) {
   try {
     const headers = {};
     if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
-    await fetch(`/api/history/${sessionId}`, { method: "DELETE", headers });
+    await fetchJsonWithRetry(`/api/history/${encodeURIComponent(sessionId)}`, { method: "DELETE", headers });
 
     if (sessionId === currentSessionId) {
       startNewChat();
@@ -607,7 +616,7 @@ async function clearHistory() {
   try {
     const headers = {};
     if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
-    await fetch("/api/history", { method: "DELETE", headers });
+    await fetchJsonWithRetry("/api/history", { method: "DELETE", headers });
     startNewChat();
     loadHistory();
   } catch (e) {
@@ -615,9 +624,23 @@ async function clearHistory() {
   }
 }
 
-function startNewChat() {
+function newChatId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return "web-" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function setChatSession(sessionId) {
+  chatViewVersion++;
+  _chatRequestInFlight = false;
+  _lastUserBubble = { text: "", at: 0 };
   stopSpeaking();
-  currentSessionId = "web-" + Math.random().toString(36).substring(2, 9);
+  if (livekitRoom || isLiveKitConnecting) disconnectLiveKit();
+  currentSessionId = sessionId;
+  return chatViewVersion;
+}
+
+function startNewChat() {
+  setChatSession(newChatId());
   const container = document.getElementById("chat-messages");
   if (container) {
     container.innerHTML = `
@@ -767,6 +790,7 @@ let _lastOpenedUrl = "";
 let _lastOpenedTime = 0;
 
 function triggerOpenUrl(url, targetName) {
+  url = safeWebUrl(url);
   if (!url) return;
   const now = Date.now();
   if (url === _lastOpenedUrl && (now - _lastOpenedTime < 2500)) {
@@ -775,39 +799,24 @@ function triggerOpenUrl(url, targetName) {
   _lastOpenedUrl = url;
   _lastOpenedTime = now;
   const label = targetName || "Application";
-  let opened = false;
-
-  // 1. Attempt to open in a new tab via window.open
   try {
-    const w = window.open(url, "_blank", "noopener,noreferrer");
-    if (w && !w.closed && typeof w.closed !== "undefined") {
-      opened = true;
-    }
-  } catch (e) {
-    opened = false;
-  }
-
-  // 2. If direct window.open was not confirmed, attempt programmatic anchor click
-  if (!opened) {
-    try {
-      const a = document.createElement("a");
-      a.href = url;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      opened = true;
-    } catch (e) {
-      opened = false;
-    }
-  }
-
-  // 3. Show non-intrusive floating toast so user can click to open in new tab if browser blocked popups
+    window.open(url, "_blank", "noopener,noreferrer");
+  } catch (e) {}
   showOpenTabToast(url, label);
 }
 
+function safeWebUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) ? url.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
 function showOpenTabToast(url, label) {
+  url = safeWebUrl(url);
+  if (!url) return;
   const existing = document.getElementById("open-tab-toast");
   if (existing) existing.remove();
 
@@ -833,6 +842,9 @@ function showOpenTabToast(url, label) {
 }
 
 async function submitChatTurn(textOverride) {
+  if (_chatRequestInFlight) return;
+  const version = chatViewVersion;
+  const sessionId = currentSessionId;
   stopSpeaking();
   const inputEl = document.getElementById("chat-input");
   const userText = (textOverride || (inputEl ? inputEl.value : "")).trim();
@@ -851,6 +863,7 @@ async function submitChatTurn(textOverride) {
   if (isOpenIntent) {
     try {
       pendingWindow = window.open("about:blank", "_blank");
+      if (pendingWindow) pendingWindow.opener = null;
     } catch (e) {
       pendingWindow = null;
     }
@@ -862,12 +875,12 @@ async function submitChatTurn(textOverride) {
     : ["thinking", "Thinking about your request..."];
   const thinkingId = appendThinkingBubble(initialStage[0], initialStage[1]);
   const retrieveTimer = setTimeout(() => {
-    if (_chatRequestInFlight) {
+    if (version === chatViewVersion && _chatRequestInFlight) {
       upsertRealtimeStatusBubble("retrieving", "Searching tools & context...");
     }
   }, 600);
   const generateTimer = setTimeout(() => {
-    if (_chatRequestInFlight) {
+    if (version === chatViewVersion && _chatRequestInFlight) {
       upsertRealtimeStatusBubble("generating", "Generating answer...");
     }
   }, 1600);
@@ -881,17 +894,11 @@ async function submitChatTurn(textOverride) {
       {
         method: "POST",
         headers: headers,
-        body: JSON.stringify({ message: userText, session_id: currentSessionId })
-      },
-      {
-        maxRetries: 1,
-        retryDelayMs: 2500,
-        onRetry: () => upsertRealtimeStatusBubble("thinking", "Waking server and retrying request..."),
+        body: JSON.stringify({ message: userText, session_id: sessionId })
       }
     );
+    if (version !== chatViewVersion) return;
     _chatRequestInFlight = false;
-    clearTimeout(retrieveTimer);
-    clearTimeout(generateTimer);
     removeMessage(thinkingId);
 
     // Check if tools yielded a URL to open
@@ -900,7 +907,7 @@ async function submitChatTurn(textOverride) {
     if (data.tool_calls_executed && data.tool_calls_executed.length > 0) {
       for (const tc of data.tool_calls_executed) {
         if ((tc.tool === "open_app" || tc.tool === "send_whatsapp_message") && tc.result && tc.result.url) {
-          targetUrlToOpen = tc.result.url;
+          targetUrlToOpen = safeWebUrl(tc.result.url);
           targetNameToOpen = tc.result.target || (tc.tool === "open_app" ? "Application" : "WhatsApp");
           break;
         }
@@ -935,16 +942,17 @@ async function submitChatTurn(textOverride) {
     loadHistory();
 
   } catch (err) {
+    if (version !== chatViewVersion) return;
     _chatRequestInFlight = false;
+    console.error("Chat turn error:", err);
+    removeMessage(thinkingId);
+    appendAssistantBubble("I encountered an error processing your request. Please try again.");
+  } finally {
     clearTimeout(retrieveTimer);
     clearTimeout(generateTimer);
     if (pendingWindow && !pendingWindow.closed) {
       pendingWindow.close();
-      pendingWindow = null;
     }
-    console.error("Chat turn error:", err);
-    removeMessage(thinkingId);
-    appendAssistantBubble("I encountered an error processing your request. Please try again.");
   }
 }
 
@@ -974,6 +982,7 @@ function setSpeakingState(speaking) {
 }
 
 function stopSpeaking() {
+  audioRequestVersion++;
   if (currentAudio) {
     try {
       currentAudio.pause();
@@ -988,6 +997,7 @@ async function playSpokenAudio(text) {
   if (!text || !audioOutputEnabled) return;
 
   stopSpeaking();
+  const version = audioRequestVersion;
 
   // Try server TTS (OpenAI TTS endpoint)
   try {
@@ -997,6 +1007,7 @@ async function playSpokenAudio(text) {
       body: JSON.stringify({ text: text, voice: "alloy" })
     });
     const data = await res.json();
+    if (version !== audioRequestVersion || !audioOutputEnabled) return;
     if (data.success && data.audio_base64) {
       const audioFmt = data.format || "mp3";
       const audio = new Audio(`data:audio/${audioFmt};base64,` + data.audio_base64);
@@ -1031,7 +1042,7 @@ async function playSpokenAudio(text) {
     }
   } catch (e) {
     console.warn("TTS playback error:", e);
-    setSpeakingState(false);
+    if (version === audioRequestVersion) setSpeakingState(false);
   }
 }
 
@@ -1130,7 +1141,7 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
             const titleTxt = item.title || "";
             const snipTxt = item.snippet && item.snippet !== titleTxt && !item.snippet.startsWith(titleTxt.slice(0, 35)) ? item.snippet : "";
             return `
-            <a href="${escapeHtml(item.source || '#')}" target="_blank" rel="noopener noreferrer" class="block p-2 rounded-lg bg-surface-container-low/70 hover:bg-surface-container transition-colors border border-surface-container">
+            <a href="${escapeHtml(safeWebUrl(item.source) || '#')}" target="_blank" rel="noopener noreferrer" class="block p-2 rounded-lg bg-surface-container-low/70 hover:bg-surface-container transition-colors border border-surface-container">
               <div class="text-xs font-semibold text-on-surface leading-snug">${escapeHtml(titleTxt)}</div>
               ${snipTxt ? `<div class="text-[11px] text-on-surface-variant leading-snug mt-0.5 line-clamp-2">${escapeHtml(snipTxt)}</div>` : ""}
               <div class="flex items-center justify-between gap-2 mt-1 text-[10px] text-on-surface-variant">
@@ -1199,7 +1210,7 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
       if ((tc.tool === "open_app" || tc.tool === "send_whatsapp_message") && tc.result && tc.result.url) {
         const label = tc.tool === "open_app" ? `Open ${(tc.result.target || "App")}` : "Open WhatsApp Chat";
         actionLinkHtml += `
-          <a href="${escapeHtml(tc.result.url)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-white text-xs font-semibold hover:bg-primary-container transition-all shadow-xs mt-1 w-fit">
+          <a href="${escapeHtml(safeWebUrl(tc.result.url) || '#')}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-white text-xs font-semibold hover:bg-primary-container transition-all shadow-xs mt-1 w-fit">
             <span>${escapeHtml(label)}</span>
             <span class="material-symbols-outlined text-[14px]">open_in_new</span>
           </a>
@@ -1257,27 +1268,37 @@ function appendAssistantBubble(text, toolCalls, requiresConfirmation = false) {
 }
 
 async function handleConfirmationDecision(btnEl, approved) {
+  if (_chatRequestInFlight) return;
+  _chatRequestInFlight = true;
+  const version = chatViewVersion;
+  const sessionId = currentSessionId;
   const box = btnEl ? btnEl.closest(".p-3") : null;
+  const original = box?.innerHTML;
   if (box) {
     box.innerHTML = `<span class="text-xs text-on-surface-variant font-medium flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-primary animate-ping"></span>Resuming: ${approved ? "Approved" : "Cancelled"}...</span>`;
   }
   const thinkingId = appendThinkingBubble();
   try {
-    const res = await fetch("/api/chat/confirm", {
+    const data = await fetchJsonWithRetry("/api/chat/confirm", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(authToken ? { "Authorization": `Bearer ${authToken}` } : {}) },
-      body: JSON.stringify({ session_id: currentSessionId, approved: approved })
+      body: JSON.stringify({ session_id: sessionId, approved: approved })
     });
-    const data = await res.json();
+    if (version !== chatViewVersion) return;
     removeMessage(thinkingId);
-    appendAssistantBubble(data.spoken_reply || data.reply, [], data.requires_confirmation || Boolean(data.needs_confirmation));
+    if (box) box.remove();
+    appendAssistantBubble(data.spoken_reply || data.reply, data.tool_calls_executed || [], data.requires_confirmation || Boolean(data.needs_confirmation));
     if (audioOutputEnabled && (data.spoken_reply || data.reply)) {
       playSpokenAudio(data.spoken_reply || data.reply);
     }
     loadHistory();
   } catch (err) {
+    if (version !== chatViewVersion) return;
+    if (box) box.innerHTML = original;
     removeMessage(thinkingId);
     appendAssistantBubble("Error processing confirmation: " + err.message, []);
+  } finally {
+    if (version === chatViewVersion) _chatRequestInFlight = false;
   }
 }
 
@@ -1297,7 +1318,8 @@ function removeMessage(id) {
 
 function escapeHtml(str) {
   if (!str) return "";
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 // --- Google OAuth (Connect Gmail) Client Handlers ---
@@ -1371,6 +1393,7 @@ async function disconnectGmailAccount() {
 window.addEventListener("message", (event) => {
   if (event.origin !== window.location.origin) return;
   if (event.data && (event.data.type === "GOOGLE_AUTH_SUCCESS" || event.data.type === "GMAIL_CONNECTED")) {
+    const previousUser = currentUser?.id;
     if (event.data.token) {
       authToken = event.data.token;
       localStorage.setItem("nexus_auth_token", authToken);
@@ -1381,7 +1404,8 @@ window.addEventListener("message", (event) => {
     closeAuthModal();
     checkAuthStatus();
     checkGmailStatus();
-    loadHistory();
+    if (currentUser?.id !== previousUser) startNewChat();
+    else loadHistory();
   }
 });
 
@@ -1424,6 +1448,8 @@ async function connectLiveKit() {
     return;
   }
 
+  const version = chatViewVersion;
+  const sessionId = currentSessionId;
   const btn = document.getElementById("livekit-connect-btn");
   const btnLabel = document.getElementById("livekit-connect-btn-label");
   const pill = document.getElementById("livekit-status-pill");
@@ -1440,9 +1466,8 @@ async function connectLiveKit() {
     }
 
     // 1. Fetch room token for a fresh WebRTC room linked to the active chat session
-    const lkRoomName = "voice-" + currentSessionId + "-" + Math.random().toString(36).substring(2, 6);
     const data = await fetchJsonWithRetry(
-      `/api/livekit/token?room=${encodeURIComponent(lkRoomName)}&session_id=${encodeURIComponent(currentSessionId)}`,
+      `/api/livekit/token?session_id=${encodeURIComponent(sessionId)}`,
       {
         headers: authToken ? { "Authorization": `Bearer ${authToken}` } : {},
       },
@@ -1450,11 +1475,13 @@ async function connectLiveKit() {
         maxRetries: 2,
         retryDelayMs: 2500,
         onRetry: () => {
+          if (version !== chatViewVersion) return;
           if (btnLabel) btnLabel.innerText = "Waking server...";
           if (pill) pill.innerText = "Waking...";
         },
       }
     );
+    if (version !== chatViewVersion) return;
 
     if (!data.success) {
       alert("LiveKit WebRTC Configuration Required:\n\n" + (data.message || "Please configure LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET in your .env file.\n\nThen start the LiveKit Agent worker with:\npython run_livekit.py dev"));
@@ -1463,7 +1490,7 @@ async function connectLiveKit() {
     }
 
     // 2. Initialize LiveKit Room
-    livekitRoom = new LivekitClient.Room({
+    const room = new LivekitClient.Room({
       adaptiveStream: true,
       dynacast: true,
       audioCaptureDefaults: {
@@ -1472,9 +1499,11 @@ async function connectLiveKit() {
         noiseSuppression: true,
       },
     });
+    livekitRoom = room;
 
     // Handle remote assistant audio tracks
-    livekitRoom.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
+    room.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      if (room !== livekitRoom) return;
       if (track.kind === LivekitClient.Track.Kind.Audio) {
         const existingAudio = document.getElementById(`audio-${participant.identity}`);
         if (existingAudio) existingAudio.remove();
@@ -1494,14 +1523,15 @@ async function connectLiveKit() {
       }
     });
 
-    livekitRoom.on(LivekitClient.RoomEvent.AudioPlaybackStatusChanged, () => {
-      if (livekitRoom && !livekitRoom.canPlaybackAudio) {
-        livekitRoom.startAudio().catch(() => {});
+    room.on(LivekitClient.RoomEvent.AudioPlaybackStatusChanged, () => {
+      if (room === livekitRoom && !room.canPlaybackAudio) {
+        room.startAudio().catch(() => {});
       }
     });
 
     // Listen for data packets from worker (e.g. real-time chat sync, auto-launch app, or open URL)
-    livekitRoom.on(LivekitClient.RoomEvent.DataReceived, (payload, participant) => {
+    room.on(LivekitClient.RoomEvent.DataReceived, (payload, participant) => {
+      if (room !== livekitRoom) return;
       try {
         const text = new TextDecoder().decode(payload);
         const dataPacket = JSON.parse(text);
@@ -1520,7 +1550,7 @@ async function connectLiveKit() {
           triggerOpenUrl(dataPacket.url, dataPacket.target || "App");
         } else if (dataPacket.type === "EMAIL_SENT") {
           const fromDesc = dataPacket.sender ? ` from ${dataPacket.sender}` : "";
-          showOpenTabToast(`[OK] Email sent to ${dataPacket.to}${fromDesc}: "${dataPacket.subject}"`, "https://mail.google.com");
+          showOpenTabToast("https://mail.google.com", `Gmail after sending to ${dataPacket.to}${fromDesc}`);
         } else if (dataPacket.type === "METRICS_UPDATE") {
           updateLiveKitMetricsUI(dataPacket);
         } else if (dataPacket.type === "AGENT_STATE") {
@@ -1534,29 +1564,36 @@ async function connectLiveKit() {
     });
 
     // Handle disconnect event
-    livekitRoom.on(LivekitClient.RoomEvent.Disconnected, () => {
-      resetLiveKitUI();
+    room.on(LivekitClient.RoomEvent.Disconnected, () => {
+      if (room === livekitRoom) resetLiveKitUI();
     });
 
     // 3. Connect to room, unlock browser audio playback, & publish local microphone
-    await livekitRoom.connect(data.url, data.token);
-    if (typeof livekitRoom.startAudio === "function") {
+    await room.connect(data.url, data.token);
+    if (room !== livekitRoom) {
+      await room.disconnect();
+      return;
+    }
+    if (typeof room.startAudio === "function") {
       try {
-        await livekitRoom.startAudio();
+        await room.startAudio();
       } catch (audioErr) {
         console.warn("Could not unlock LiveKit audio playback immediately:", audioErr);
       }
     }
+    if (room !== livekitRoom) return;
     try {
-      await livekitRoom.localParticipant.setMicrophoneEnabled(true, {
+      await room.localParticipant.setMicrophoneEnabled(true, {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
       });
     } catch (micErr) {
+      if (room !== livekitRoom) return;
       console.warn("Microphone access error:", micErr);
       alert("Microphone Access Required:\nPlease allow microphone access in your browser address bar to speak with LiveKit.");
     }
+    if (room !== livekitRoom) return;
 
     // Update UI to Connected State
     if (btn) {
@@ -1570,27 +1607,29 @@ async function connectLiveKit() {
     if (latency) latency.classList.remove("hidden");
     updateMicUI("connected");
   } catch (err) {
+    if (version !== chatViewVersion) return;
     console.error("LiveKit connection error:", err);
     alert("Could not connect to LiveKit WebRTC room: " + err.message);
-    resetLiveKitUI();
+    await disconnectLiveKit();
   } finally {
-    isLiveKitConnecting = false;
+    if (version === chatViewVersion) isLiveKitConnecting = false;
   }
 }
 
 async function disconnectLiveKit() {
-  if (livekitRoom) {
-    try {
-      await livekitRoom.disconnect();
-    } catch (e) {}
-    livekitRoom = null;
-  }
+  const room = livekitRoom;
   resetLiveKitUI();
+  if (room) {
+    try {
+      await room.disconnect();
+    } catch (e) {}
+  }
 }
 
 function resetLiveKitUI() {
   livekitRoom = null;
   isLiveKitConnecting = false;
+  document.querySelectorAll('audio[id^="audio-"]').forEach(audio => audio.remove());
   const btn = document.getElementById("livekit-connect-btn");
   const btnLabel = document.getElementById("livekit-connect-btn-label");
   const pill = document.getElementById("livekit-status-pill");

@@ -45,7 +45,8 @@ def test_livekit_status_and_token_configured():
         assert res_t.status_code == 200
         data = res_t.json()
         assert data["success"] is True
-        assert data["room"] == "custom-room"
+        assert data["room"].startswith("voice-")
+        assert data["room"] != client.get("/api/livekit/token?room=custom-room").json()["room"]
         assert data["url"] == "wss://nexus-demo.livekit.cloud"
         assert isinstance(data["token"], str)
         assert len(data["token"]) > 50
@@ -64,11 +65,30 @@ def test_livekit_tools_instantiation():
 
 
 @pytest.mark.asyncio
-async def test_local_edge_tts_stream_adapter_real_streaming():
-    """Verify that LocalEdgeTTS properly streams audio through LiveKit StreamAdapter without raising NotImplementedError."""
+async def test_local_edge_tts_stream_adapter_real_streaming(monkeypatch):
+    """Decode a stand-in provider's MP3 audio through the real LiveKit stream adapter."""
+    import io
+    import sys
+    from types import SimpleNamespace
+    import av
+    import numpy as np
     from livekit.agents import tts
     from agent.local_voice import LocalEdgeTTS
 
+    output = io.BytesIO()
+    with av.open(output, "w", format="mp3") as container:
+        encoder = container.add_stream("mp3", rate=24000)
+        frame = av.AudioFrame.from_ndarray(np.zeros((1, 2400), dtype=np.int16), format="s16", layout="mono")
+        frame.sample_rate = 24000
+        for packet in encoder.encode(frame) + encoder.encode(None):
+            container.mux(packet)
+
+    async def stream_audio():
+        yield {"type": "audio", "data": output.getvalue()}
+
+    monkeypatch.setitem(sys.modules, "edge_tts", SimpleNamespace(
+        Communicate=lambda *_: SimpleNamespace(stream=stream_audio),
+    ))
     edge = LocalEdgeTTS()
     adapter = tts.StreamAdapter(tts=edge)
     stream = adapter.stream()
@@ -160,13 +180,16 @@ async def test_livekit_workshop_agents_and_consent_tasks(monkeypatch):
     assert ActionConsentTask("send email") is not None
 
 
-def test_realtime_news_and_updates_endpoints():
+def test_realtime_news_and_updates_endpoints(monkeypatch):
     """Verify /api/news, /api/updates/publish, and /api/metrics/livekit endpoints."""
     client = TestClient(app)
-    pub = client.post("/api/updates/publish", json={
+    monkeypatch.setenv("NEXUS_INTERNAL_API_KEY", "test-internal-key")
+    payload = {
         "event_type": "METRICS_UPDATE",
-        "data": {"turn_latency_ms": 312.5, "eou_ms": 120.0, "llm_ttft_ms": 110.0, "tts_ttfb_ms": 82.5},
-    })
+        "data": {"turn_latency_ms": 312.5, "eou_ms": 120.0, "room": "private-room"},
+    }
+    assert client.post("/api/updates/publish", json=payload).status_code == 403
+    pub = client.post("/api/updates/publish", headers={"X-Nexus-Internal-Key": "test-internal-key"}, json=payload)
     assert pub.status_code == 200
     assert pub.json()["success"] is True
 
@@ -174,6 +197,7 @@ def test_realtime_news_and_updates_endpoints():
     assert m.status_code == 200
     assert m.json()["count"] >= 1
     assert m.json()["avg_turn_latency_ms"] is not None
+    assert "room" not in m.json()["metrics"][0]
 
     with patch("agent.tools.search._fetch_google_news_rss", return_value=[{
         "title": "Sample Live Headline",
@@ -215,28 +239,39 @@ def test_ollama_nested_tool_args_unwrapping():
 
 
 @pytest.mark.asyncio
-async def test_piper_offline_tts_and_fallback_adapter():
-    """Verify offline Piper TTS produces WAV and streams PCM frames inside LiveKit FallbackAdapter."""
+async def test_piper_offline_tts_and_fallback_adapter(monkeypatch, tmp_path):
+    """Check availability and stream PCM through the adapter using a stand-in Piper voice."""
+    from types import SimpleNamespace
     from livekit.agents import tts
-    from agent.local_voice import LocalPiperTTS, LocalEdgeTTS, synthesize_speech_local_with_format_async
+    from agent import local_voice
 
-    piper_tts = LocalPiperTTS()
-    if piper_tts.is_available:
-        audio_bytes, fmt = await synthesize_speech_local_with_format_async("Hello Krish.")
-        assert fmt == "wav"
-        assert audio_bytes[:4] == b"RIFF"
+    model_path = tmp_path / "voice.onnx"
+    model_path.touch()
+    monkeypatch.setenv("PIPER_MODEL_PATH", str(model_path))
+    monkeypatch.setattr(local_voice, "_get_piper_voice", lambda *_: None)
+    assert local_voice.LocalPiperTTS().is_available is False
 
-        edge_tts = LocalEdgeTTS()
-        fb = tts.FallbackAdapter([piper_tts, edge_tts], max_retry_per_tts=1, sample_rate=piper_tts.sample_rate)
-        sa = tts.StreamAdapter(tts=fb)
-        frames = []
+    chunk = SimpleNamespace(sample_channels=1, sample_width=2, sample_rate=22050, audio_int16_bytes=bytes(4410))
+    voice = SimpleNamespace(config=SimpleNamespace(sample_rate=22050), synthesize=lambda _: [chunk])
+    monkeypatch.setattr(local_voice, "_get_piper_voice", lambda *_: voice)
+    piper_tts = local_voice.LocalPiperTTS()
+    assert piper_tts.is_available is True
+    audio_bytes, fmt = await local_voice.synthesize_speech_local_with_format_async("Offline synthesis fixture.")
+    assert fmt == "wav"
+    assert audio_bytes[:4] == b"RIFF"
+
+    fb = tts.FallbackAdapter([piper_tts, local_voice.LocalEdgeTTS()], max_retry_per_tts=1, sample_rate=piper_tts.sample_rate)
+    sa = tts.StreamAdapter(tts=fb)
+    frames = []
+    try:
         async with sa.synthesize("Testing offline synthesis.") as stream:
             async for ev in stream:
                 frames.append(ev.frame)
+    finally:
         await sa.aclose()
         await fb.aclose()
-        assert len(frames) >= 1
-        assert frames[0].sample_rate == piper_tts.sample_rate
+    assert frames
+    assert frames[0].sample_rate == piper_tts.sample_rate
 
 
 def test_uncalled_email_recipient_extraction():

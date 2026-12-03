@@ -11,7 +11,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from dotenv import load_dotenv
 
 # Ensure current workspace root is in sys.path
@@ -49,7 +48,7 @@ def _start_livekit_supervisor(stop_event: threading.Event) -> threading.Thread:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                 break
-            time.sleep(5)
+            stop_event.wait(5)
 
     t = threading.Thread(target=_runner, daemon=True, name="nexus-livekit-supervisor")
     t.start()
@@ -75,8 +74,7 @@ if __name__ == "__main__":
     print("=" * 65)
 
     stop_event = threading.Event()
-    if embedded_lk:
-        _start_livekit_supervisor(stop_event)
+    supervisor = _start_livekit_supervisor(stop_event) if embedded_lk else None
 
     try:
         uvicorn.run(
@@ -89,3 +87,5 @@ if __name__ == "__main__":
         )
     finally:
         stop_event.set()
+        if supervisor is not None:
+            supervisor.join(timeout=6)

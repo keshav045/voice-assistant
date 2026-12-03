@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 from typing import Annotated, Any, Dict, List, Optional, TypedDict
 
 from dotenv import load_dotenv
@@ -25,6 +26,7 @@ from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command
+from redis.exceptions import WatchError
 
 from agent.lc_tools import (
     _CAPTURED_TOOL_RESULTS,
@@ -33,9 +35,12 @@ from agent.lc_tools import (
     _CURRENT_USER_QUERY,
     LANGGRAPH_TOOLS,
 )
+from agent.confirm import is_confirmed
 from agent.llm_config import llm_extra_body, require_llm_config, resolve_llm_config
-from agent.persistence import get_checkpointer
+from agent.persistence import get_checkpointer, get_checkpoint_state
 from agent.prompts import SYSTEM_PROMPT
+from agent.redis_store import get_redis_client
+from agent.session import get_messages_for_prompt
 from agent.screening import screen_input, screen_output
 from agent.tools.search import (
     extract_web_search_query,
@@ -141,7 +146,7 @@ def _extract_executed_tools(
     cap_list = list(captured or [])
     cap_idx = 0
     executed: List[Dict[str, Any]] = []
-    for msg in slice_msgs:
+    for index, msg in enumerate(msg_list):
         if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
             for tc in msg.tool_calls:
                 t_name = tc.get("name") or ""
@@ -149,6 +154,8 @@ def _extract_executed_tools(
                     t_name = "web_search"
                 t_args = tc.get("args") or {}
                 t_id = tc.get("id") or t_name
+                if t_id not in tool_outputs and (index < start_idx or not cap_list):
+                    continue
                 raw_out = tool_outputs.get(t_id) or tool_outputs.get(tc.get("name") or "", "")
 
                 rich_res: Optional[Dict[str, Any]] = None
@@ -337,10 +344,19 @@ def run_langgraph_turn(
             "screening": input_screen.to_dict(),
         }
 
-    if is_live_default:
-        require_llm_config()
-
     clean_prompt = input_screen.sanitized_text
+    checkpoint = get_checkpoint_state(session_id, active_graph)
+    if checkpoint["has_interrupt"]:
+        if is_confirmed(clean_prompt) is not None:
+            return resume_langgraph_turn(clean_prompt, session_id, active_graph, user_id, client_handles_urls)
+        pending = checkpoint["interrupts"][0]
+        question = pending.get("prompt", "Please say yes or no.") if isinstance(pending, dict) else str(pending)
+        return {"reply": question, "spoken": question, "needs_confirmation": True, "confirmation_data": pending,
+                "tool_calls_executed": [], "status": "pending_confirmation", "session_id": session_id}
+
+    cfg = {"configurable": {"thread_id": session_id}}
+    history = get_messages_for_prompt(session_id) if is_live_default and not checkpoint["exists"] else []
+    messages = [*history, HumanMessage(content=clean_prompt)]
 
     is_real_unmocked = (graph_instance is None) and (active_graph is _DEFAULT_GRAPH_REF)
     if is_real_unmocked:
@@ -351,10 +367,13 @@ def run_langgraph_turn(
             screening_dict=input_screen.to_dict(),
         )
         if fast_out is not None:
+            active_graph.update_state(cfg, {"messages": [*messages, AIMessage(content=fast_out["spoken"])]}, as_node="agent")
             return fast_out
 
-    callbacks = get_active_callbacks(session_id=session_id, user_id=user_id)
-    cfg = {"configurable": {"thread_id": session_id}, "callbacks": callbacks}
+    if is_live_default:
+        require_llm_config()
+
+    cfg["callbacks"] = get_active_callbacks(session_id=session_id, user_id=user_id)
 
     captured_buf: List[Dict[str, Any]] = []
     uid_tok = _CURRENT_USER_ID.set(user_id or "guest")
@@ -370,7 +389,7 @@ def run_langgraph_turn(
     ) as span:
         try:
             out = active_graph.invoke(
-                {"messages": [HumanMessage(content=clean_prompt)]},
+                {"messages": messages},
                 cfg,
             )
             executed_tools = _extract_executed_tools(out.get("messages", []), start_idx=None, captured=captured_buf)
@@ -460,6 +479,31 @@ def resume_langgraph_turn(
     client_handles_urls: bool = False,
 ) -> Dict[str, Any]:
     """Resume a halted LangGraph agent run with user's approval decision."""
+    client = get_redis_client()
+    lock_key = f"nexus:graph:resume:{session_id}"
+    lock_token = secrets.token_hex(16)
+    if not client.set(lock_key, lock_token, nx=True, ex=300):
+        message = "A confirmation is already being processed."
+        return {"reply": message, "spoken": message, "status": "in_progress", "session_id": session_id}
+    try:
+        return _resume_langgraph_turn(decision, session_id, graph_instance, user_id, client_handles_urls)
+    finally:
+        try:
+            with client.pipeline() as pipe:
+                pipe.watch(lock_key)
+                if pipe.get(lock_key) == lock_token:
+                    pipe.multi()
+                    pipe.delete(lock_key)
+                    pipe.execute()
+        except WatchError:
+            pass
+        except Exception:
+            logger.exception("Failed to release LangGraph confirmation lock")
+
+
+def _resume_langgraph_turn(
+    decision: str, session_id: str, graph_instance: Optional[Any], user_id: str, client_handles_urls: bool,
+) -> Dict[str, Any]:
     active_graph = graph_instance if graph_instance is not None else graph
     callbacks = get_active_callbacks(session_id=session_id, user_id=user_id)
     cfg = {"configurable": {"thread_id": session_id}, "callbacks": callbacks}

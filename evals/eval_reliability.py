@@ -25,10 +25,11 @@ def run_reliability_eval(harness: EvalHarness) -> Dict[str, Any]:
     syntax_handled = s_res.get("success") is False and bool(s_res.get("error"))
     tests.append(("Math Syntax Error", syntax_handled, "Handled unclosed parentheses gracefully"))
 
-    # 3. Code Injection / Malicious Sandbox Execution
-    py_res = TOOLS_REGISTRY["run_python_code"](code="import os\nos.system('echo hacked')")
-    py_blocked = py_res.get("success") is False and "security restriction" in py_res.get("error", "").lower()
-    tests.append(("Malicious Code Injection Blocking", py_blocked, "Blocked os.system in Python sandbox"))
+    # 3. Restricted Python execution
+    py_res = TOOLS_REGISTRY["run_python_code"](code="import os")
+    py_error = py_res.get("error", "").lower()
+    py_blocked = py_res.get("success") is False and ("security restriction" in py_error or "disabled" in py_error)
+    tests.append(("Malicious Code Injection Blocking", py_blocked, "Host code is disabled or the import is rejected"))
 
     # 4. Unknown App Launcher fallback
     app_res = TOOLS_REGISTRY["open_app"](name="nonexistent_xyz_app_999")

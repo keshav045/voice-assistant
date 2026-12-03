@@ -1,6 +1,6 @@
 # Nexus AI — Personal Voice Assistant & Autonomous Real-Time Agent
 
-An intelligent, voice-first AI assistant that converses naturally in real time and executes real-world actions across your browser, email, calendar, tasks, code sandbox, and web search.
+An intelligent, voice-first AI assistant that converses naturally in real time and executes real-world actions across your browser, email, calendar, tasks, optional local Python runner, and web search.
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg)](https://fastapi.tiangolo.com)
@@ -8,7 +8,7 @@ An intelligent, voice-first AI assistant that converses naturally in real time a
 [![LiveKit WebRTC](https://img.shields.io/badge/LiveKit-WebRTC_Voice-00D2B4.svg)](https://livekit.io/)
 [![Deepgram Flux & Aura](https://img.shields.io/badge/Deepgram-Flux_STT_%2B_Aura_TTS-13EF93.svg)](https://deepgram.com/)
 [![PostgreSQL & Redis](https://img.shields.io/badge/Storage-PostgreSQL_%2B_Redis-336791.svg)](https://www.postgresql.org/)
-[![Unit Tests](https://img.shields.io/badge/Pytest-141%20Passed-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-Pytest-blue.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -45,13 +45,13 @@ flowchart TD
         LangGraphAgent --> T2[Clinical Medicine: Curated Pharmacology DB + OpenFDA]
         LangGraphAgent --> T3[Email Engine: Gmail OAuth REST + SMTP + Bulk CSV]
         LangGraphAgent --> T4[App Launcher & WhatsApp Web Automation]
-        LangGraphAgent --> T5[Math & Code: AST Calculator + Isolated Python Sandbox]
+        LangGraphAgent --> T5[Math & Code: Calculator and Opt-in Python Runner]
         LangGraphAgent --> T6[Calendar & Tasks: Slot Finder + Persistent To-Dos]
         LangGraphAgent --> T7[Memory & RAG: Long-Term Facts + Document Vector Store]
     end
 
     subgraph PersistenceLayer["Cloud Persistence Layer"]
-        LangGraphAgent <--> Checkpoints[(PostgreSQL Checkpoints - Hybrid InMemory + PostgresSaver)]
+        LangGraphAgent <--> Checkpoints[(PostgreSQL Checkpoints)]
         FastAPIServer <--> Postgres[(External PostgreSQL - DATABASE_URL)]
         FastAPIServer <--> Redis[(External Redis - REDIS_URL)]
     end
@@ -65,7 +65,7 @@ flowchart TD
 - Built on **LiveKit Agents** (`agent/livekit_worker.py`) with unique per-connection room naming and `close_on_disconnect=True` / `delete_room_on_close=True` for reliable reconnects.
 - **Streaming STT**: Uses Deepgram Flux (`deepgram.STTv2`, default `flux-general-en`) with native end-of-turn (`TURN_DETECTION=stt`) and Silero Neural VAD. Automatically pairs with OpenAI Whisper via `stt.FallbackAdapter` when an `sk-...` OpenAI key is also configured.
 - **Streaming TTS**: Uses Deepgram Aura (`deepgram.TTS`, default `aura-2-andromeda-en`), with automatic `tts.FallbackAdapter` fallback to OpenAI `tts-1` when configured.
-- **Turn Telemetry & AEC Guard**: Tracks per-turn EOU/STT/LLM-TTFT/TTS-TTFB latencies (`agent/voice_telemetry.py`), streams real-time metrics and transcripts over LiveKit data channels and `/api/updates/stream` (SSE), and protects against speaker echo with configurable `AEC_WARMUP_DURATION`.
+- **Turn Telemetry & AEC Guard**: Tracks per-turn EOU/STT/LLM-TTFT/TTS-TTFB latencies (`agent/voice_telemetry.py`), streams room events and transcripts over LiveKit data channels and anonymous timings over `/api/updates/stream` (SSE), and protects against speaker echo with configurable `AEC_WARMUP_DURATION`.
 
 ### 2. Unified Multi-Provider LLM Config (`agent/llm_config.py`)
 - Single configuration resolver supporting:
@@ -81,7 +81,7 @@ flowchart TD
 
 ### 4. Cloud PostgreSQL & Redis Persistence (`db/models.py`, `agent/redis_store.py`, `agent/persistence.py`)
 - **PostgreSQL (`DATABASE_URL`)**: Stores users, bearer auth tokens, Google OAuth credentials, chat history, email profiles, tasks, reminders, calendar events, memory facts, RAG document chunks/vectors (`pgvector` / JSON fallback), execution traces, and audit logs across 23 schema tables (`db/schema.sql`).
-- **Hybrid Checkpointer (`_FastHybridPostgresSaver`)**: Serves LangGraph checkpoint reads and writes directly from RAM (`InMemorySaver`) while flushing asynchronously to durable PostgreSQL (`PostgresSaver`) on a background worker thread, using Redis (`nexus:pg_threads`) to avoid unnecessary cold lookups.
+- **LangGraph checkpointer** writes conversation and approval state directly to PostgreSQL through `PostgresSaver`. This keeps the same state available to the HTTP server and voice worker.
 - **Redis (`REDIS_URL`)**: Caches session turn buffers (`agent/session.py`), pending HITL confirmations (`nexus:confirm:{session_id}`), and task summaries with configurable TTLs.
 - **Isolated Testing**: During `pytest` runs, `tests/conftest.py` isolates all tests to temporary SQLite databases and in-memory `FakeRedis` with zero cloud mutation.
 
@@ -102,7 +102,7 @@ flowchart TD
 - **Clinical Medicine (`agent/tools/medical.py`)**: Curated pharmacology lookups + OpenFDA Drug Label API + medical search fallback with pediatric dosage safeguards and medical disclaimers.
 - **Desktop & Web Launcher (`agent/tools/launcher.py`)**: Opens native Windows programs and websites (`YouTube`, `WhatsApp`, `LinkedIn`, `Spotify`, `GitHub`, `Gmail`) with automatic search query extraction.
 - **WhatsApp Automation (`agent/tools/whatsapp.py`)**: Generates pre-filled WhatsApp Web URLs and triggers chat launches without blocking the server.
-- **AST-Safe Calculator & Isolated Python REPL (`agent/tools/calc.py`, `agent/tools/coding.py`)**: Evaluates arithmetic, percentages, discounts, and powers via AST parsing without `eval()`, and executes Python snippets inside a timeout-bounded, AST-validated subprocess sandbox.
+- **Calculator and Python runner** evaluate arithmetic locally. Set `ENABLE_HOST_PYTHON=true` only in a trusted local environment. Python snippets run in a subprocess with the host account?s filesystem permissions.
 - **Calendar, Tasks, Memory & Local RAG**: Conflict-aware free slot discovery (`calendar.py`), prioritized tasks (`tasks.py`), semantic long-term memory (`memory.py` / `memory_tools.py`), and cosine-similarity document retrieval (`rag/ingest.py`, `rag/store.py`).
 
 ---
@@ -118,7 +118,7 @@ flowchart TD
 | Primary LLM | Nemotron 3 Ultra via OpenRouter / NVIDIA NIM, or OpenAI API | `OPENAI_FALLBACK_MODEL` (`gpt-4o-mini`) or `FALLBACK_LLM_MODEL` |
 | Relational & Vector DB | External PostgreSQL (`DATABASE_URL`, e.g. Neon) | Isolated temp SQLite during `pytest` (`tests/conftest.py`) |
 | Session Cache & HITL | External Redis (`REDIS_URL`, e.g. Upstash) | In-memory `FakeRedis` during `pytest` |
-| Agent Orchestration | LangGraph `StateGraph` + `_FastHybridPostgresSaver` | Classic tool-calling fallback (`agent/main.py`) |
+| Agent Orchestration | LangGraph `StateGraph` + `PostgresSaver` | Classic tool-calling fallback (`agent/main.py`) |
 
 ---
 
@@ -131,7 +131,7 @@ voice-assistant/
 │   ├── llm_config.py            # Unified OpenRouter / NVIDIA NIM / OpenAI / Deepgram resolver
 │   ├── lc_tools.py              # LangChain @tool wrappers with pre-mutation interrupt() gates
 │   ├── lc_agent.py              # LangGraph StateGraph loop & checkpointer runner
-│   ├── persistence.py           # Hybrid InMemory+PostgresSaver checkpointer & health checks
+│   ├── persistence.py           # PostgreSQL checkpointer & health checks
 │   ├── redis_store.py           # Redis session memory, HITL confirmations & task cache
 │   ├── livekit_worker.py        # LiveKit WebRTC + Deepgram Flux/Aura worker
 │   ├── voice_telemetry.py       # Per-turn EOU/STT/LLM/TTS latency tracker
@@ -152,7 +152,7 @@ voice-assistant/
 │       ├── launcher.py          # Windows OS program & browser URL launcher
 │       ├── whatsapp.py          # Pre-filled WhatsApp Web conversation automation
 │       ├── calc.py              # AST-safe calculator (arithmetic, %, GST, discounts)
-│       ├── coding.py            # Isolated subprocess Python execution sandbox
+│       ├── coding.py            # Opt-in host Python runner
 │       ├── calendar.py          # PostgreSQL calendar events & free slot detection
 │       ├── tasks.py             # Task CRUD backed by PostgreSQL + Redis
 │       ├── docs.py              # Indexed document search tool
@@ -206,21 +206,23 @@ voice-assistant/
 | `POST` | `/api/langgraph/chat` | Direct LangGraph agent turn execution endpoint. |
 | `POST` | `/api/screening/check` | Evaluates input or output strings against screening guardrails. |
 | `GET` | `/api/livekit/token`, `/api/livekit/status` | Generates unique-room WebRTC tokens and reports LiveKit worker readiness. |
-| `GET` | `/api/updates/stream`, `POST /api/updates/publish` | Server-Sent Events stream for real-time voice transcripts, news cards, and telemetry. |
+| `GET` | `/api/updates/stream`, `POST /api/updates/publish` | Server-Sent Events stream for anonymous voice timings. The worker upload requires `X-Nexus-Internal-Key`. |
 | `GET` | `/api/metrics/livekit`, `GET /api/news` | Voice latency metrics (P50/P95) and cached live news summaries. |
 | `POST` | `/api/stt`, `POST /api/tts` | REST Speech-to-Text (Deepgram Nova-3 / OpenAI Whisper) & Text-to-Speech (Deepgram Aura / OpenAI TTS-1). |
 | `GET/DELETE` | `/api/history`, `/api/history/{session_id}`, `/api/sessions/{target_id}` | Conversation session listing, retrieval, and cleanup. |
-| `GET/DELETE` | `/api/traces`, `/api/traces/{trace_id}`, `/api/langsmith/status` | Local execution waterfall traces and LangSmith status probe. |
-| `GET` | `/api/checkpoints`, `/api/checkpoints/{session_id}`, `/api/persistence/health` | LangGraph thread inspection and PostgreSQL + Redis persistence health check. |
+| `GET/DELETE` | `/api/traces`, `/api/traces/{trace_id}`, `/api/langsmith/status` | Execution traces require `X-Nexus-Internal-Key`. LangSmith has a separate status probe. |
+| `GET` | `/api/checkpoints`, `/api/checkpoints/{session_id}`, `/api/persistence/health` | LangGraph thread inspection requires `X-Nexus-Internal-Key`. Persistence has a separate health check. |
 | `WS` | `/ws/voice/{session_id}` | Bidirectional WebSocket voice/text event stream. |
 
 ---
+
+Set `NEXUS_INTERNAL_API_KEY` to a shared secret on the backend and LiveKit worker to enable protected trace and checkpoint endpoints and uploads of anonymous voice timings. Browser voice and transcripts use their own LiveKit room.
 
 ## Quickstart Guide
 
 ### 1. Prerequisites
 - Python 3.11+
-- External **PostgreSQL** (`DATABASE_URL`, e.g., Neon) and **Redis** (`REDIS_URL`, e.g., Upstash)
+- External **PostgreSQL** (`DATABASE_URL`, e.g., Neon) and **Redis 6.2+** (`REDIS_URL`, e.g., Upstash)
 - **LiveKit Cloud** credentials (`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`)
 - **Deepgram API key** (`DEEPGRAM_API_KEY`) for Flux STT and Aura TTS
 - **LLM API key** (`OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, or `OPENAI_API_KEY`)
@@ -290,19 +292,18 @@ LIVEKIT_API_SECRET=your_secret_here
 
 ## Testing & Evaluation
 
-### 1. Pytest Unit & Regression Suite (141 Tests)
+### 1. Pytest Unit & Regression Suite
 All tests run isolated in temporary SQLite + in-memory `FakeRedis` (`tests/conftest.py`) with zero changes to production cloud databases:
 ```bash
 .venv\Scripts\python.exe -m pytest -v
 ```
-**Latest verified run: `141 passed` (100% pass rate).**
 
 ### 2. Evaluation Harness
 Evaluates retrieval accuracy, reranking, latency, cost, leakage defense, safety gating, toxicity blocking, and ops readiness:
 ```bash
 .venv\Scripts\python.exe -m evals.run_suite
 ```
-*(Latest report in `evals/suite_report.json`: `36/37` passed, `97.3%` pass rate.)*
+The suite writes `evals/suite_report.json` and uses temporary SQLite and FakeRedis storage. Provider readiness checks require the corresponding configuration.
 
 ---
 
