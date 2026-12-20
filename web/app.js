@@ -144,64 +144,52 @@ function upsertRealtimeStatusBubble(stage, detail = "") {
   if (!container) return null;
 
   const normStage = String(stage || "").toLowerCase().trim();
-  const stageOrder = ["thinking", "retrieving", "generating", "speaking"];
-  if (!stageOrder.includes(normStage)) {
-    if (normStage === "listening" || normStage === "idle" || normStage === "") {
-      clearRealtimeStatusBubble();
-    }
+  if (normStage === "idle" || normStage === "") {
+    clearRealtimeStatusBubble();
     return null;
   }
 
-  const defaultDetails = {
-    thinking: "Thinking about your request...",
-    retrieving: "Retrieving live information...",
-    generating: "Generating answer...",
-    speaking: "Speaking response...",
-  };
-  const stageTitles = {
-    thinking: "Thinking",
-    retrieving: "Retrieving",
-    generating: "Generating Answer",
-    speaking: "Speaking",
-  };
-  const stepLabels = [
-    ["thinking", "Thinking"],
-    ["retrieving", "Retrieving"],
-    ["generating", "Generating"],
-    ["speaking", "Speaking"],
-  ];
+  let mode = "dots";
+  if (normStage === "listening") {
+    mode = "listening";
+  } else if (normStage === "speaking") {
+    mode = "speaking";
+  } else if (!["thinking", "retrieving", "generating"].includes(normStage)) {
+    return null;
+  }
 
-  const effDetail = (detail || "").trim() || defaultDetails[normStage] || "Processing...";
-  if (_activeStatusStage === normStage && _activeStatusDetail === effDetail && document.getElementById("realtime-status-bubble")) {
+  if (_activeStatusStage === mode && document.getElementById("realtime-status-bubble")) {
     keepStatusBubbleAtBottom();
     return "realtime-status-bubble";
   }
-  _activeStatusStage = normStage;
-  _activeStatusDetail = effDetail;
+  _activeStatusStage = mode;
+  _activeStatusDetail = detail || "";
 
-  const activeIdx = stageOrder.indexOf(normStage);
-  const stepsHtml = stepLabels.map(([key, label], idx) => {
-    const isCurrent = idx === activeIdx;
-    const isDone = idx < activeIdx;
-    const pillCls = isCurrent
-      ? "bg-primary text-white shadow-xs font-semibold"
-      : isDone
-        ? "bg-emerald-100 text-emerald-800 border border-emerald-200 font-medium"
-        : "bg-surface-container text-on-surface-variant/70";
-    return `<span class="px-2 py-0.5 rounded-full text-[10px] transition-all ${pillCls}">${escapeHtml(label)}</span>`;
-  }).join(`<span class="text-on-surface-variant/40 text-[10px] select-none">&rsaquo;</span>`);
-
-  const iconHtml = normStage === "speaking"
-    ? `<div class="waveform-active flex items-center gap-0.5 h-4 shrink-0" aria-hidden="true">
-         <span class="w-0.5 h-2 rounded-full bg-primary"></span>
-         <span class="w-0.5 h-3 rounded-full bg-primary"></span>
-         <span class="w-0.5 h-4 rounded-full bg-primary"></span>
-         <span class="w-0.5 h-2.5 rounded-full bg-primary"></span>
-       </div>`
-    : `<span class="relative flex h-2.5 w-2.5 shrink-0">
-         <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-60"></span>
-         <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-primary"></span>
-       </span>`;
+  let contentHtml = "";
+  let surfaceCls = "bg-surface-container-low border-surface-container";
+  if (mode === "listening") {
+    surfaceCls = "bg-emerald-50 border-emerald-200";
+    contentHtml = `
+      <span class="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+        <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75"></span>
+        <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-600"></span>
+      </span>
+      <span class="text-xs font-medium text-emerald-800">Listening</span>
+      <span class="nexus-typing-dots nexus-typing-dots--listening" aria-hidden="true"><span></span><span></span><span></span></span>
+    `;
+  } else if (mode === "speaking") {
+    contentHtml = `
+      <div class="waveform-active flex items-center gap-0.5 h-4 shrink-0" aria-hidden="true">
+        <span class="w-0.5 h-2 rounded-full bg-primary"></span>
+        <span class="w-0.5 h-3 rounded-full bg-primary"></span>
+        <span class="w-0.5 h-4 rounded-full bg-primary"></span>
+        <span class="w-0.5 h-2.5 rounded-full bg-primary"></span>
+      </div>
+      <span class="text-xs font-medium text-on-surface-variant">Speaking</span>
+    `;
+  } else {
+    contentHtml = `<span class="nexus-typing-dots" role="status" aria-label="Loading"><span></span><span></span><span></span></span>`;
+  }
 
   let bubble = document.getElementById("realtime-status-bubble");
   if (!bubble) {
@@ -215,14 +203,8 @@ function upsertRealtimeStatusBubble(stage, detail = "") {
     <div class="w-8 h-8 rounded-full bg-primary/15 border border-primary/25 flex items-center justify-center text-primary text-xs font-bold shrink-0 mt-0.5">
       AI
     </div>
-    <div class="flex flex-col gap-2 px-4 py-3 rounded-2xl rounded-tl-sm bg-surface-container-low border border-surface-container shadow-xs min-w-[240px]">
-      <div class="flex items-center gap-2">
-        ${iconHtml}
-        <span class="text-xs font-bold text-on-surface">${escapeHtml(stageTitles[normStage] || "Processing")}</span>
-      </div>
-      <div class="text-xs text-on-surface-variant">${escapeHtml(effDetail)}</div>
-      <div class="flex flex-wrap items-center gap-1 pt-0.5">${stepsHtml}</div>
-      <div class="h-1 w-full rounded-full nexus-stage-bar"></div>
+    <div class="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-sm border shadow-xs ${surfaceCls}">
+      ${contentHtml}
     </div>
   `;
   container.appendChild(bubble);
@@ -276,9 +258,9 @@ function updateRealtimeAgentState(state, detail = "") {
     pill.innerText = text;
     pill.className = `text-[10px] px-2 py-0.5 rounded-full font-semibold border ${cls}`;
   }
-  if (key === "thinking" || key === "retrieving" || key === "generating" || key === "speaking") {
+  if (key === "listening" || key === "thinking" || key === "retrieving" || key === "generating" || key === "speaking") {
     upsertRealtimeStatusBubble(key, detail);
-  } else if (key === "listening" || key === "idle") {
+  } else if (key === "idle") {
     clearRealtimeStatusBubble();
   }
 }
@@ -836,6 +818,13 @@ function updateMicUI(state) {
       ? "Listening. Click to send or press Escape to cancel. Stops after 30 seconds."
       : busy ? "Press Escape to cancel." : "Click the mic to record, then click again to send.";
     if (chatInput) chatInput.placeholder = active ? "Listening…" : "Ask anything or record a message…";
+    if (active) {
+      upsertRealtimeStatusBubble("listening");
+    } else if (busy) {
+      upsertRealtimeStatusBubble("thinking");
+    } else if (_activeStatusStage === "listening" || (_activeStatusStage === "dots" && !_chatRequestInFlight)) {
+      clearRealtimeStatusBubble();
+    }
   }
 }
 
