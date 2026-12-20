@@ -429,9 +429,12 @@ def test_voice_diagnosis_tools_entities_manifest_and_recorder(monkeypatch, tmp_p
     assert snap["stt_final_ms"] == 950.0
 
     # Resource snapshot returns RAM / commit / RSS metrics on Windows without error
+    import platform
     res_snap = read_system_resource_snapshot()
-    assert "ram_total_gb" in res_snap
-    assert res_snap.get("process_peak_rss_mb", 0) > 0
+    assert isinstance(res_snap, dict)
+    if platform.system() == "Windows":
+        assert "ram_total_gb" in res_snap
+        assert res_snap.get("process_peak_rss_mb", 0) > 0
 
     # Entity accuracy scores numbers, percentages, amounts, emails, and names separately from WER
     ent_ok = compute_entity_accuracy(
