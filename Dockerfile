@@ -1,55 +1,39 @@
-# Production Dockerfile for Nexus AI Voice Assistant
-# Multi-platform support (Linux amd64, arm64)
+FROM node:22-alpine AS dashboard
+WORKDIR /build/web-build
+COPY web-build/package*.json ./
+RUN npm ci --ignore-scripts --no-fund --no-audit
+COPY web-build/build.cjs ./
+COPY web/ ../web/
+RUN npm run build
 
 FROM python:3.11-slim
 
-# Prevent Python from writing .pyc files & buffer stdout/stderr
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PORT=8000 \
-    HOST=0.0.0.0 \
-    DB_PATH=/app/data/voice_assistant.db
+    PYTHON_DOTENV_DISABLED=1 \
+    ENVIRONMENT=production \
+    NEXUS_DISABLE_DESKTOP_SIDE_EFFECTS=1 \
+    ENABLE_HOST_PYTHON=false \
+    PORT=8000 HOST=0.0.0.0
 
 WORKDIR /app
-
-# Install system dependencies including curl for container health checks
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    ca-certificates \
-    libportaudio2 \
-    && rm -rf /var/lib/apt/lists/*
+    ca-certificates curl libportaudio2 libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 1000 appuser
 
-# Install Python dependencies first for optimal Docker layer caching
-COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+COPY requirements-linux.lock ./
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-linux.lock \
+    && python -m pip check
 
-# Create non-root application user and runtime directories
-RUN useradd -m -u 1000 appuser && \
-    mkdir -p /app/data /app/models /app/logs && \
-    chown -R appuser:appuser /app
-
-# Copy application source code & runtime assets
-COPY --chown=appuser:appuser agent/ ./agent/
-COPY --chown=appuser:appuser db/ ./db/
-COPY --chown=appuser:appuser web/ ./web/
-COPY --chown=appuser:appuser rag/ ./rag/
-COPY --chown=appuser:appuser tests/ ./tests/
-COPY --chown=appuser:appuser run_server.py ./
-COPY --chown=appuser:appuser run_livekit.py ./
-COPY --chown=appuser:appuser run_voice.py ./
-COPY --chown=appuser:appuser contacts.csv ./
-COPY --chown=appuser:appuser pytest.ini ./
-COPY --chown=appuser:appuser .env.example ./
-
-# Switch to non-root security user
+COPY agent/ ./agent/
+COPY db/ ./db/
+COPY --from=dashboard /build/web-build/dist/ ./web/
+COPY rag/ ./rag/
+COPY run_server.py run_livekit.py ./
 USER appuser
-
+RUN python -c "from agent.livekit_worker import server_options; from agent.persistence import get_checkpointer"
 EXPOSE 8000
-
-# Health check verifies HTTP server, cloud PostgreSQL, and Redis connectivity
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
-
-# Production server start with dynamic port support
-CMD ["sh", "-c", "python run_server.py"]
+HEALTHCHECK --interval=20s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -fsS --max-time 8 "http://127.0.0.1:${PORT}/ready" || exit 1
+CMD ["python", "run_server.py"]

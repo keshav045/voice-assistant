@@ -102,7 +102,7 @@ flowchart TD
 - **Clinical Medicine (`agent/tools/medical.py`)**: Curated pharmacology lookups + OpenFDA Drug Label API + medical search fallback with pediatric dosage safeguards and medical disclaimers.
 - **Desktop & Web Launcher (`agent/tools/launcher.py`)**: Opens native Windows programs and websites (`YouTube`, `WhatsApp`, `LinkedIn`, `Spotify`, `GitHub`, `Gmail`) with automatic search query extraction.
 - **WhatsApp Automation (`agent/tools/whatsapp.py`)**: Generates pre-filled WhatsApp Web URLs and triggers chat launches without blocking the server.
-- **Calculator and Python runner** evaluate arithmetic locally. Set `ENABLE_HOST_PYTHON=true` only in a trusted local environment. Python snippets run in a subprocess with the host account?s filesystem permissions.
+- **Calculator and Python runner** evaluate arithmetic locally. Set `ENABLE_HOST_PYTHON=true` only in a trusted local environment. Python snippets run in a subprocess with the host account's filesystem permissions.
 - **Calendar, Tasks, Memory & Local RAG**: Conflict-aware free slot discovery (`calendar.py`), prioritized tasks (`tasks.py`), semantic long-term memory (`memory.py` / `memory_tools.py`), and cosine-similarity document retrieval (`rag/ingest.py`, `rag/store.py`).
 
 ---
@@ -198,7 +198,8 @@ voice-assistant/
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/health`, `/api/health` | Service, LLM, PostgreSQL, Redis, and Deepgram readiness check. |
+| `GET` | `/health`, `/api/health` | Storage health and configured providers. |
+| `GET /ready` | Production configuration, database, checkpointer, Redis and LiveKit worker readiness. |
 | `POST` | `/api/auth/signup`, `/api/auth/login`, `/api/auth/logout`, `GET /api/auth/me` | User account authentication and session bearer tokens. |
 | `GET/POST` | `/api/auth/google/url`, `/callback`, `/status`, `/disconnect` | 1-click Google OAuth flow for Gmail access. |
 | `POST` | `/api/chat` | Primary conversational turn endpoint (LangGraph + screening + tool dispatch). |
@@ -218,7 +219,42 @@ voice-assistant/
 
 Set `NEXUS_INTERNAL_API_KEY` to a shared secret on the backend and LiveKit worker to enable protected trace and checkpoint endpoints and uploads of anonymous voice timings. Browser voice and transcripts use their own LiveKit room.
 
-## Quickstart Guide
+## Run locally on Windows
+
+Use Python 3.11 and PowerShell from the project root. A fresh installation needs the optional speech dependencies.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
+.\.venv\Scripts\python.exe run_server.py --local
+```
+
+Open [the dashboard](http://127.0.0.1:8000). Click **Record voice**, wait for **Listening**, say “What time is it?” and click again to send. Escape cancels a recording. Each clip stops after 30 seconds. The first request may download the selected Whisper model. Windows Speech produces WAV replies, with browser speech as a fallback.
+
+Local mode runs one server on loopback, keeps chat history and LangGraph checkpoints in `.nexus-local/`, and uses an in-memory Redis substitute. Pending local confirmations expire when the server exits. The server reads local model and timezone settings without loading cloud credentials from `.env`. Web search, news, and externally hosted dashboard assets still use the network.
+
+### Optional local language model
+
+The local launcher checks `OPENAI_BASE_URL` on loopback for the model named by `OPENAI_MODEL`. Start that service first. If the model is missing, the dashboard shows **Built-in tools** and still handles arithmetic, time, tasks and other recognized commands.
+
+For example, with the Transformers serving CLI and Qwen2.5 weights already installed and cached, run this in a separate PowerShell terminal.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "3"
+transformers serve --host 127.0.0.1 --port 18094 --model-timeout 90 --device cpu --dtype float32 --no-trust-remote-code
+```
+
+Start the assistant in the project terminal with these process-only overrides.
+
+```powershell
+$env:OPENAI_BASE_URL = "http://127.0.0.1:18094/v1"
+$env:OPENAI_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+$env:WHISPER_MODEL_SIZE = "tiny.en"
+.\.venv\Scripts\python.exe run_server.py --local
+```
+
+## Cloud quickstart
 
 ### 1. Prerequisites
 - Python 3.11+
@@ -292,6 +328,17 @@ LIVEKIT_API_SECRET=your_secret_here
 
 ## Testing & Evaluation
 
+Run the credential-free evaluation and check a running local server from a second terminal.
+
+```powershell
+.\.venv\Scripts\python.exe -m evals.run_suite --offline
+.\.venv\Scripts\python.exe scripts/smoke.py --voice --model
+```
+
+The offline report goes to `evals/offline_report.json` and skips the production promotion gate. The smoke test uses generated speech encoded as WebM/Opus. It checks transcription, chat, audio replies, LangGraph, task confirmation, duplicate confirmation handling, and history cleanup. Omit `--model` when using only built-in tools. Omit `--voice` on systems without Windows Speech.
+
+GitHub Actions runs the regression and offline checks, builds the Docker image, and runs `scripts/smoke.py --ci` against disposable PostgreSQL and Redis services. The CI option creates a test account. Use it only with a disposable database.
+
 ### 1. Pytest Unit & Regression Suite
 All tests run isolated in temporary SQLite + in-memory `FakeRedis` (`tests/conftest.py`) with zero changes to production cloud databases:
 ```bash
@@ -309,8 +356,7 @@ The suite writes `evals/suite_report.json` and uses temporary SQLite and FakeRed
 
 ## Deployment
 
-- **Docker Compose**: Run `docker-compose up -d --build` with `.env` populated (`DATABASE_URL`, `REDIS_URL`, `DEEPGRAM_API_KEY`, `LIVEKIT_*`, and LLM keys).
-- **Cloud Hosting Guide**: See [DEPLOYMENT.md](DEPLOYMENT.md) for Neon PostgreSQL, Upstash Redis, LiveKit Cloud, OpenRouter/NVIDIA NIM, and Render/VPS worker setup.
+Follow the [local Docker release guide](DEPLOYMENT.md#option-a--local-docker-release) for the loopback dashboard, PostgreSQL, Redis, Deepgram and either OpenRouter or NVIDIA. Production requires sign-in and a registered LiveKit worker. Run the live smoke test before release.
 
 ---
 

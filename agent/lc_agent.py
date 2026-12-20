@@ -36,7 +36,7 @@ from agent.lc_tools import (
     LANGGRAPH_TOOLS,
 )
 from agent.confirm import is_confirmed
-from agent.llm_config import llm_extra_body, require_llm_config, resolve_llm_config
+from agent.llm_config import llm_extra_body, resolve_llm_config
 from agent.persistence import get_checkpointer, get_checkpoint_state
 from agent.prompts import SYSTEM_PROMPT
 from agent.redis_store import get_redis_client
@@ -303,8 +303,9 @@ def _try_fast_deterministic_turn(
             if calc_res.get("success") and calc_res.get("spoken"):
                 return _finish(calc_res["spoken"], [{"tool": "calculator", "args": {"expression": clean_prompt}, "result": calc_res}])
 
-    # 3. Fast time lookup
-    if low in {"time", "current time", "what time is it", "what is the time"}:
+    # Speech recognition adds sentence punctuation to otherwise exact clock requests.
+    if low.rstrip(" .?!") in {"time", "current time", "what time is it", "what is the time",
+                             "what's the time", "what’s the time"}:
         t_res = _search_impl.get_current_time()
         if t_res.get("success") and t_res.get("spoken"):
             return _finish(t_res["spoken"], [{"tool": "get_current_time", "args": {}, "result": t_res}])
@@ -370,8 +371,10 @@ def run_langgraph_turn(
             active_graph.update_state(cfg, {"messages": [*messages, AIMessage(content=fast_out["spoken"])]}, as_node="agent")
             return fast_out
 
-    if is_live_default:
-        require_llm_config()
+    if is_live_default and not resolve_llm_config()["configured"]:
+        return {"status": "unconfigured", "spoken": "Chat model unavailable.",
+                "reply": "Chat model unavailable.", "tool_calls_executed": [],
+                "needs_confirmation": False, "session_id": session_id}
 
     cfg["callbacks"] = get_active_callbacks(session_id=session_id, user_id=user_id)
 
@@ -457,7 +460,7 @@ def run_langgraph_turn(
             else:
                 spoken_err = "I encountered an error processing your request."
             return {
-                "reply": f"I encountered an error executing this request: {exc}",
+                "reply": spoken_err,
                 "spoken": spoken_err,
                 "needs_confirmation": False,
                 "tool_calls_executed": [],
@@ -579,7 +582,7 @@ def _resume_langgraph_turn(
     except Exception as exc:
         logger.error(f"LangGraph resume error on session {session_id}: {exc}", exc_info=True)
         return {
-            "reply": f"Error resuming execution: {exc}",
+            "reply": "Error resuming execution.",
             "spoken": "Error resuming execution.",
             "needs_confirmation": False,
             "tool_calls_executed": [],

@@ -240,9 +240,6 @@ def _transcribe_audio_bytes(
     size_key = _stt_model_size(model_size)
     device = _stt_device()
     threads = _stt_cpu_threads(cpu_threads)
-    model = _get_whisper_model(size_key, device=device, cpu_threads=threads)
-    if not model:
-        return ""
     audio = _decode_audio_to_16k_float32(audio_bytes)
     if audio.size == 0:
         return ""
@@ -250,6 +247,9 @@ def _transcribe_audio_bytes(
     rms = float(np.sqrt(np.mean(np.square(audio))))
     # Skip silent or ultra-low noise frames before running decoder passes
     if peak < 0.008 or rms < 0.0015:
+        return ""
+    model = _get_whisper_model(size_key, device=device, cpu_threads=threads)
+    if not model:
         return ""
     if 0.015 <= peak < 0.35 and rms >= 0.003:
         gain = min(4.0, 0.45 / peak)
@@ -273,6 +273,9 @@ def _transcribe_audio_bytes(
     }
     if use_vad:
         tx_kwargs["vad_parameters"] = {"min_silence_duration_ms": 300}
+        if os.getenv("NEXUS_LOCAL") == "1":
+            # Preserve short voice commands such as "yes" or "no".
+            tx_kwargs["vad_parameters"].update(min_speech_duration_ms=100, threshold=0.4, speech_pad_ms=350)
     if prompt:
         tx_kwargs["initial_prompt"] = prompt
 
@@ -566,6 +569,31 @@ class EdgeChunkedStream(tts.ChunkedStream):
         except Exception as e:
             logger.error(f"EdgeChunkedStream synthesis error: {e}")
             raise
+
+
+def synthesize_windows_wav(text: str) -> bytes:
+    """Render plain text to 16 kHz PCM without playing it on the server."""
+    import pythoncom
+    from win32com.client import Dispatch
+
+    pythoncom.CoInitialize()
+    try:
+        voice = Dispatch("SAPI.SpVoice")
+        stream = Dispatch("SAPI.SpMemoryStream")
+        stream.Format.Type = 18  # SAFT16kHz16BitMono
+        voice.AudioOutputStream = stream
+        voice.Speak(text, 16)  # SVSFIsNotXML
+        pcm = bytes(stream.GetData())
+    finally:
+        pythoncom.CoUninitialize()
+
+    if not pcm:
+        raise RuntimeError("Windows Speech returned no audio")
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        wav.writeframes(pcm)
+    return output.getvalue()
 
 
 def transcribe_audio_local(

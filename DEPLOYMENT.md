@@ -22,7 +22,7 @@ The Nexus Voice Assistant is an asynchronous FastAPI + LiveKit + LangGraph servi
 
 ## 2. Environment Configuration
 
-Copy `.env.example` to `.env` in the project root:
+For a local release, skip to Option A. For managed hosting, configure the service environment using the sample keys and set ENVIRONMENT=production.
 
 ```bash
 cp .env.example .env
@@ -50,45 +50,59 @@ cp .env.example .env
 
 ## 3. Production Deployment Options
 
-### Option A: Docker & Docker Compose (Recommended)
+### Option A — Local Docker release
 
-The repository provides a multi-stage, non-root `Dockerfile` and `docker-compose.yml` with health checks and persistent volume mounting.
+Use a running Linux Docker engine and Docker Compose v2 or later. The local overlay starts PostgreSQL 16 and Redis 7 on an internal network with named volumes. The app listens on loopback. The separate desktop demo uses its own SQLite database.
 
-#### 1. Build and Run with Docker Compose
-```bash
-# Start container in detached mode
-docker-compose up -d --build
+#### Prepare settings in PowerShell
 
-# Inspect running containers
-docker-compose ps
+~~~
+.\.venv\Scripts\python.exe scripts/prepare_release.py
+$stack = @("--env-file", ".env.production", "-f", "docker-compose.yml", "-f", "compose.local.yml")
+docker compose @stack config --quiet
+docker compose @stack build
+docker compose @stack run --rm --no-deps nexus-voice-assistant python -m agent.production
+~~~
 
-# View live container logs
-docker-compose logs -f
-```
+The helper creates an ignored .env.production once. It generates a URL-safe PostgreSQL password and an internal API key and copies only the LiveKit, Deepgram, OpenRouter and NVIDIA credentials present in .env. It preserves an existing release file. Keep this file private. Avoid printing expanded Compose configuration. Shell variables override file settings.
 
-#### 2. Standalone Docker Run
-```bash
-# Build production image
-docker build -t nexus-voice-assistant:latest .
+Before starting, set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, DEEPGRAM_API_KEY and either OPENROUTER_API_KEY or NVIDIA_API_KEY in .env.production. Choose a model available to the selected account with OPENAI_MODEL, or leave it blank for the configured Nemotron default. With both keys present OpenRouter takes priority. Leave OPENAI_BASE_URL unset for automatic routing. An optional Google sign-in integration requires both Google client credentials and a fixed HTTPS GOOGLE_REDIRECT_URI. Leave these blank for a local password-only release.
 
-# Run with persistent data volume and environment variables
-docker run -d \
-  --name nexus_voice_assistant \
-  --restart unless-stopped \
-  -p 8000:8000 \
-  -e OPENAI_API_KEY="your-api-key-here" \
-  -e OPENAI_MODEL="gpt-4o" \
-  -v nexus_data:/app/data \
-  nexus-voice-assistant:latest
-```
+#### Start and check
 
-#### 3. Verify Health Check
-```bash
-docker inspect --format='{{json .State.Health}}' nexus_voice_assistant
-curl http://localhost:8000/health
-```
+~~~
+docker compose @stack up -d --wait --wait-timeout 180
+docker compose @stack ps
+Invoke-RestMethod http://127.0.0.1:8000/ready
+~~~
 
----
+A partial stack can serve local tools while readiness fails. The embedded worker is withheld when production settings are incomplete. Inspect the configuration command above for missing variable names. Restart after changes using docker compose @stack up -d --build. The default port can be changed in .env.production.
+
+Create a dedicated smoke account on [the local dashboard](http://127.0.0.1:8000). Supply the existing account via NEXUS_SMOKE_USER and NEXUS_SMOKE_PASSWORD in the shell environment. Run this opt-in check only when provider usage is authorized. It calls the providers and can incur charges.
+
+~~~
+.\.venv\Scripts\python.exe scripts/smoke.py --live
+~~~
+
+The check uses sign-in, a LiveKit grant, Deepgram audio synthesis and transcription, a LangGraph model response and reply synthesis. It removes the test conversation and logs out. To check WebRTC separately, connect the dashboard microphone and ask for the time. Verify an audible answer and disconnect. The HTTP check does not establish a media room.
+
+#### Test the release without cloud credentials
+
+The GitHub workflow runs this isolated stack after the regression and offline suites. Use a fresh Compose project and a clean shell without provider, tracing or database environment variables. Only use --ci on a disposable database. It creates test users.
+
+~~~
+$env:POSTGRES_PASSWORD = "ci-only"
+$env:START_LIVEKIT_WORKER = "false"
+$env:PORT = "18093"
+$ci = @("-p", "nexus-release-check", "--env-file", ".env.production.example", "-f", "docker-compose.yml", "-f", "compose.local.yml")
+docker compose @ci up -d --build
+curl.exe --fail --retry 35 --retry-all-errors --retry-delay 2 http://127.0.0.1:18093/health
+.\.venv\Scripts\python.exe scripts/smoke.py --port 18093 --ci
+docker compose @ci down --volumes
+Remove-Item Env:POSTGRES_PASSWORD, Env:START_LIVEKIT_WORKER, Env:PORT
+~~~
+
+Only this disposable project should use the volume removal option. The missing provider settings intentionally keep /ready at HTTP 503 in this test.
 
 ### Option B: Cloud Platform Deployments
 
@@ -97,11 +111,11 @@ Nexus is fully containerized and automatically adheres to dynamic cloud port bin
 #### 1. Deploy on Render (Blueprint via `render.yaml`)
 1. Push your repository to GitHub (`keshav045/voice-assistant`).
 2. In the [Render Dashboard](https://dashboard.render.com), click **New +** -> **Blueprint** and select your repository.
-3. Render reads `render.yaml` and creates the `nexus-voice-assistant` Docker web service (`plan: free`, with `START_LIVEKIT_WORKER=true` and `/health` check).
+3. Render reads `render.yaml` and creates the `nexus-voice-assistant` Docker web service (`plan: free`, with `START_LIVEKIT_WORKER=true` and a /ready check).
 4. Enter your secret values when prompted (`OPENROUTER_API_KEY` or `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, plus optional Gmail/Google OAuth keys) and click **Deploy Blueprint** (or update them anytime under **Environment**).
 5. Once live, copy your `https://<your-service>.onrender.com` URL:
    - Leave `GOOGLE_REDIRECT_URI` unset (it auto-resolves to `https://<your-service>.onrender.com/api/auth/google/callback`) and add that exact callback URL to **Google Cloud Console -> Credentials -> Authorized redirect URIs**.
-6. *(Optional Paid Scale-Out)*: To run `run_livekit.py start` in a dedicated Render Background Worker (`plan: starter`), uncomment `nexus-voice-worker` in `render.yaml`, set `START_LIVEKIT_WORKER=false` on the web service, share secrets via a Render Environment Group, and add `BACKEND_URL=https://<your-service>.onrender.com`.
+6. *(Optional Paid Scale-Out)*: To run `run_livekit.py start` in a dedicated Render Background Worker (`plan: starter`), uncomment `nexus-voice-worker` in `render.yaml`, set `START_LIVEKIT_WORKER=false` on the web service, share secrets via a Render Environment Group, and configure both BACKEND_URL and a private LIVEKIT_WORKER_HEALTH_URL that the web container can reach.
 
 #### 2. Deploy on Railway
 1. Install Railway CLI or connect via the [Railway Dashboard](https://railway.app).
@@ -244,38 +258,21 @@ sudo certbot --nginx -d yourdomain.com
 
 ---
 
-## 4. Production Health Probes & Monitoring
+## 4. Monitoring and operations
 
-The application includes two dedicated monitoring endpoints:
-- `GET /health`: Used by load balancers, container orchestrators (Docker, Kubernetes), and uptime monitors.
-- `GET /api/health`: Provides diagnostic status on PostgreSQL connectivity, Redis memory/session store health, Deepgram configuration, and Nemotron 3 Ultra readiness.
+| Endpoint | Meaning |
+| --- | --- |
+| GET /health or /api/health | Checks database and Redis connectivity and reports configured capabilities. |
+| GET /ready | Returns 200 only with valid production configuration, PostgreSQL, a working LangGraph PostgreSQL checkpointer, Redis and a registered worker. Returns 503 otherwise. Use for Docker and load balancer checks. |
+| GET /api/persistence/health | Reports storage backends. Production responses omit record counts. |
 
-Example payload:
-```json
-{
-  "status": "healthy",
-  "database": "ok",
-  "database_backend": "postgresql",
-  "redis": {"connected": true, "backend": "redis"},
-  "llm_provider": "openrouter",
-  "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
-  "llm_ready": true,
-  "deepgram_ready": true,
-  "stt_model": "flux-general-en",
-  "tts_model": "aura-2-andromeda-en",
-  "orchestrator": "langgraph",
-  "service": "AI Assistant",
-  "version": "1.0.0"
-}
-```
+Readiness makes no billable model or speech requests. Use the live smoke test before approving a release. Offline evaluations cover deterministic behavior only.
 
----
+## 5. Release maintenance
 
-## 5. Security & Maintenance Checklist
-
-- [x] **Non-Root Container**: Container runs under dedicated user `appuser` (UID 1000).
-- [x] **Database & Memory Store**: External cloud PostgreSQL (`psycopg_pool.ConnectionPool` + `PostgresSaver`) paired with Redis (`REDIS_URL`) for fast session state, task/memory caching, and HITL confirmations.
-- [x] **Credential Protection**: Passwords hashed using PBKDF2-HMAC-SHA256 (`db/models.py`). Session tokens are cryptographically random 256-bit hexadecimal strings.
-- [x] **Dynamic Port Binding**: Application responds dynamically to `$PORT` passed by cloud container providers.
-- [x] **Graceful Fallbacks**: Web-based launcher and clipboard messaging fallback gracefully when desktop applications or GUI displays are unavailable.
-
+- Keep the local stack bound to loopback. Before exposing a deployment, configure HTTPS and trusted proxy headers, control sign-ups, set provider spending limits, and back up the persistent stores. The local overlay is a single-host setup.
+- Production requires a signed-in user for chat, LiveKit tokens, speech and news. It limits account requests to 15 per client address and assistant requests to 60 per account per minute. Production voice uses LiveKit. The legacy voice WebSocket is disabled.
+- Session tokens are stored as digests and expire after seven days. Users with older sessions must sign in again. Use a separate, private LiveKit project for the release.
+- Stop with docker compose @stack down to retain the volumes. Back up PostgreSQL using pg_dump and retain a tested restore before changing schema or storage. Keep the original PostgreSQL password for that volume. Editing the file alone does not change an initialized database password.
+- Tag the last verified image before upgrading. For rollback, restore the previous Compose files and image and use up -d --no-build with compatible volumes. Restore from the backup when a schema change prevents rollback.
+- Refresh requirements-linux.lock using the uv command in its header. Review the diff and rebuild. Keep web-build/package-lock.json in sync with the dashboard dependencies. The production image builds the CSS and bundles the browser SDK and fonts without a runtime CDN dependency.

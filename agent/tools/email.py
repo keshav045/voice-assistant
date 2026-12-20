@@ -18,6 +18,7 @@ Voice usage examples:
 from __future__ import annotations
 
 import csv
+from agent.production import production
 import html
 import logging
 import os
@@ -98,6 +99,8 @@ def _load_contacts_from_csv(csv_path: Optional[str] = None) -> Tuple[List[Dict[s
     Returns:
       (list_of_contacts, error_message_or_None)
     """
+    if production():
+        return [], "Server contact files are disabled."
     target_path = (csv_path or "contacts.csv").strip()
     
     # Try current directory or absolute path
@@ -723,7 +726,7 @@ def send_email(
     # Internal dispatcher: checks direct sender credentials, Google OAuth, then SMTP
     def _deliver(to_em: str, subj: str, bdy: str) -> Dict[str, Any]:
         # If user explicitly provided sender credentials, or has an email profile, use SMTP
-        if sender_email and sender_password:
+        if not production() and sender_email and sender_password:
             return _send_smtp(
                 to_email=to_em,
                 subject=subj,
@@ -760,6 +763,9 @@ def send_email(
                 "error": res.get("error"),
                 "spoken": f"I tried to send the email from your connected Google account ({sender_em}), but Google reported an error: {res.get('error')}. Please reconnect your Gmail in the dashboard.",
             }
+
+        if production():
+            return {"success": False, "spoken": "Please connect your Gmail account before sending."}
 
         # Fallback to SMTP using profile or environment credentials (respect custom 3-arg test mocks)
         import inspect

@@ -14,7 +14,7 @@ import re
 import secrets
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
@@ -25,7 +25,9 @@ from fastapi import Depends, FastAPI, Request, Response, WebSocket, WebSocketDis
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from agent.production import configuration_errors, production, readiness, take_request_slot, worker_ready
 from openai import AsyncOpenAI
 
 from db.models import (
@@ -53,7 +55,7 @@ from db.models import (
     db_delete_chat_session,
     list_database_tables,
 )
-from agent.llm_config import resolve_deepgram_api_key, resolve_llm_config
+from agent.llm_config import livekit_credentials as _get_clean_livekit_creds, resolve_deepgram_api_key, resolve_llm_config
 from agent.redis_store import (
     get_redis_client,
     redis_get_confirmation,
@@ -85,13 +87,9 @@ logger = logging.getLogger("voice_assistant")
 
 app = FastAPI(title="AI Assistant", version="1.0.0")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if not production():
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False,
+                       allow_methods=["*"], allow_headers=["*"])
 
 _GUEST_COOKIE = "nexus_guest"
 _GOOGLE_STATE_COOKIE = "nexus_google_state"
@@ -101,8 +99,44 @@ def _guest_user_id(token: str) -> str:
     return "guest-" + hashlib.sha256(token.encode()).hexdigest()
 
 
+_ACCOUNT_ROUTES = {"/api/auth/signup", "/api/auth/login", "/api/auth/google/url"}
+_PAID_ROUTES = {"/api/chat", "/api/chat/confirm", "/api/langgraph/chat", "/api/news",
+                "/api/stt", "/api/tts", "/api/livekit/token"}
+
+
+def _check_production_access(request: Request) -> None:
+    path = request.url.path.rstrip("/")
+    if request.method in {"POST", "PUT", "PATCH"}:
+        length = request.headers.get("content-length", "")
+        if not length.isdecimal() or len(length) > 10:
+            raise HTTPException(411, "Content-Length required.")
+        if int(length) > (6 * 1024 * 1024 if path == "/api/stt" else 64 * 1024):
+            raise HTTPException(413, "Request body too large.")
+    if path in _ACCOUNT_ROUTES:
+        identity = request.client.host if request.client else "unknown"
+        allowed = take_request_slot("account", identity, 15)
+    elif path in _PAID_ROUTES:
+        user = get_current_user_optional(request.headers.get("authorization"))
+        if not user:
+            raise HTTPException(401, "Sign in to use the assistant.")
+        request.state.authenticated_id = user["id"]
+        allowed = take_request_slot("assistant", str(user["id"]), 60)
+    else:
+        return
+    if not allowed:
+        raise HTTPException(429, "Too many requests. Try again in a minute.")
+
+
 @app.middleware("http")
 async def bind_guest_session(request: Request, call_next):
+    if production():
+        try:
+            if request.url.path.startswith("/api/"):
+                await asyncio.to_thread(_check_production_access, request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        except Exception:
+            return JSONResponse({"detail": "Account service unavailable."}, status_code=503)
     guest_token = request.cookies.get(_GUEST_COOKIE, "")
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", guest_token):
         guest_token = secrets.token_urlsafe(32)
@@ -111,6 +145,10 @@ async def bind_guest_session(request: Request, call_next):
         set_cookie = False
     request.state.guest_user_id = _guest_user_id(guest_token)
     response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/") or request.url.path in {"/health", "/ready"}:
+        response.headers["Cache-Control"] = "no-store"
     if set_cookie and (request.url.path == "/" or request.url.path.startswith("/api/")):
         response.set_cookie(_GUEST_COOKIE, guest_token, httponly=True,
                             secure=request.url.scheme == "https", samesite="lax", max_age=604800)
@@ -151,7 +189,8 @@ def _get_async_openai_client(
         client_kwargs: Dict[str, Any] = {
             "api_key": api_key,
             "base_url": base_url,
-            "timeout": httpx.Timeout(25.0, connect=4.0),
+            # Numeric timeouts work with both httpx and httpx2 based OpenAI clients.
+            "timeout": 25.0,
             "max_retries": 1,
         }
         if default_headers:
@@ -165,25 +204,25 @@ def _get_async_openai_client(
 
 # --- Request / Response Models ---
 class SignupRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=1024)
     email: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=1024)
 
 
 class ChatRequest(BaseModel):
-    message: str
-    session_id: Optional[str] = None
+    message: str = Field(min_length=1, max_length=16000)
+    session_id: Optional[str] = Field(default=None, max_length=256)
     user_id: Optional[str] = None
     use_langgraph: Optional[bool] = None
 
 
 class ConfirmRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(min_length=1, max_length=256)
     approved: Optional[bool] = None
     decision: Optional[str] = None
     user_id: Optional[str] = None
@@ -202,7 +241,7 @@ class ChatResponse(BaseModel):
 
 
 class TTSRequest(BaseModel):
-    text: str
+    text: str = Field(max_length=4000)
     voice: Optional[str] = "aura-2-andromeda-en"
     speed: Optional[float] = 1.0
 
@@ -669,6 +708,8 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
         or lower_q.startswith("serch ")
         or lower_q.startswith("look up ")
         or lower_q.startswith("google ")
+        or (os.getenv("NEXUS_LOCAL") == "1" and not is_personal_or_conversational_query(clean_text)
+            and re.search(r"\b(weather|forecast|stock price|live news)\b", lower_q))
         or "cricket score" in lower_q
         or "live score" in lower_q
         or "scorecard" in lower_q
@@ -681,7 +722,7 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
         planned.append(("web_search", s_args))
 
     # Tasks
-    elif lower_q.startswith("add a task") or lower_q.startswith("add a high priority task"):
+    elif re.match(r"^add (?:a )?(?:high priority )?task\b", lower_q):
         t_title = re.sub(r"^add\s+(a\s+)?(high\s+priority\s+)?task\s*", "", clean_text, flags=re.I).strip()
         prio = "high" if "high priority" in lower_q else "medium"
         t_args_single: Dict[str, Any] = {"title": t_title}
@@ -697,15 +738,12 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
             l_args["limit"] = limit
         planned.append(("list_tasks", l_args))
 
-    elif lower_q.startswith("mark task") or lower_q.startswith("complete task"):
-        tid = re.search(r"\b(\d+|task-[a-f0-9]+)\b", lower_q)
-        target = tid.group(1) if tid else clean_text
-        planned.append(("complete_task", {"task_id": target}))
-
-    elif lower_q.startswith("delete task"):
-        tid = re.search(r"\b(\d+|task-[a-f0-9]+)\b", lower_q)
-        target = tid.group(1) if tid else clean_text
-        planned.append(("delete_task", {"task_id": target}))
+    elif lower_q.startswith(("mark task", "complete task", "delete task")):
+        target = re.sub(r"^(?:mark|complete|delete) task\s*", "", clean_text, flags=re.I).rstrip(".?")
+        if lower_q.startswith("mark task"):
+            target = re.sub(r"\s+(?:as )?(?:done|complete|completed)$", "", target, flags=re.I)
+        action = "delete_task" if lower_q.startswith("delete") else "complete_task"
+        planned.append((action, {"task_id": target}))
 
     # Calendar
     elif "on my calendar" in lower_q or "what do i have tomorrow" in lower_q or lower_q.startswith("events on"):
@@ -783,7 +821,7 @@ def _plan_single_uncalled_intent(clean_text: str) -> List[Tuple[str, Dict[str, A
         planned.append(("get_current_time", tm_args))
 
     # Universal live search catch-all for general factual/weather/price/lookup queries
-    elif is_web_search_query(clean_text) and not any(
+    elif os.getenv("NEXUS_LOCAL") != "1" and is_web_search_query(clean_text) and not any(
         k in lower_q for k in ["email", "emails", "inbox", "my docs", "docs", "task", "meeting", "calendar", "schedule", "whatsapp"]
     ):
         s_query = extract_web_search_query(clean_text) or clean_text
@@ -1232,14 +1270,14 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
     # Memory fact retrieval (only on question queries, not write/forget commands)
     if not lower_input.startswith("remember") and not lower_input.startswith("forget") and any(k in lower_input for k in ["favourite colour", "favorite color", "favourite color", "favorite colour"]):
         facts = await asyncio.to_thread(db_list_facts, None, effective_user_id)
-        f_col = "blue"
+        f_col = None
         for f in facts:
             if "colour" in f.get("fact", "").lower() or "color" in f.get("fact", "").lower():
                 words = f.get("fact", "").split()
                 if words:
                     f_col = words[-1].strip(" .")
                     break
-        spoken = f"Your favourite colour is {f_col}."
+        spoken = f"Your favourite colour is {f_col}." if f_col else "I don't know your favourite colour yet."
         add_turn(session_id, clean_text, spoken)
         return {
             "spoken_reply": spoken,
@@ -1313,7 +1351,8 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
             "model": curr_model,
         }
 
-    if llm_cfg.get("configured"):
+    local = os.getenv("NEXUS_LOCAL") == "1"
+    if llm_cfg.get("configured") and not local:
         try:
             spoken, requires_confirmation_flag = await _run_openai_tool_loop(
                 api_key=curr_key,
@@ -1400,7 +1439,7 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
             spoken = res.get("spoken", f"Opening {target}.")
 
         # 3. Mathematical Calculations
-        elif any(re.search(rf"\b{re.escape(k)}\b", lower) for k in ["calculate", "math", "sqrt", "percent", "discount"]) or re.search(r"\d\s*[+\-*/%]\s*\d|\*\*", lower):
+        elif any(re.search(rf"\b{re.escape(k)}\b", lower) for k in ["calculate", "math", "sqrt", "percent", "discount"]) or re.search(r"\d\s*(?:[+\-*/%]|plus|minus|times|divided by)\s*\d|\*\*", lower):
             expr = re.sub(r"^(?:calculate|what\s+is)\s+", "", clean_text, flags=re.IGNORECASE).strip()
             res, _ = await _stage_or_execute_tool("calculator", {"expression": expr or clean_text}, session_id, effective_user_id, clean_text)
             executed_tools.append({"tool": "calculator", "args": {"expression": expr or clean_text}, "result": res})
@@ -1483,7 +1522,7 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
                         spoken = "Who would you like me to email, and what is their email address?"
 
             # 8. Universal Web Search Fallback
-            elif (
+            elif not local and (
                 is_web_search_query(clean_text)
                 or is_llm_refusal_or_no_live_data(spoken)
             ):
@@ -1492,7 +1531,31 @@ async def process_user_turn(user_text: str, session_id: str, user_id: Optional[s
                 executed_tools.append({"tool": "web_search", "args": {"query": search_q}, "result": res})
                 spoken = res.get("spoken") or f"Found search information for '{clean_text}'."
             elif not spoken:
-                spoken = f"I am Nexus AI. You said: '{clean_text}'. How can I help you today?"
+                if local and llm_cfg["configured"]:
+                    # Small local models often cannot process a large tool schema.
+                    # Let the deterministic planner handle actions first.
+                    history = get_messages_for_prompt(session_id)
+                    try:
+                        client = _get_async_openai_client(curr_key, curr_base)
+                        completion = await client.chat.completions.create(
+                            model=curr_model,
+                            messages=[
+                                {"role": "system", "content": "You are Nexus AI. Answer briefly in plain speech. Never claim to have performed actions."},
+                                *history[-6:],
+                                {"role": "user", "content": clean_text},
+                            ],
+                            max_tokens=96,
+                            temperature=0.2,
+                        )
+                        spoken = (completion.choices[0].message.content or "").strip()
+                    except Exception as exc:
+                        logger.warning("Local model request failed (%s)", type(exc).__name__)
+                    if not spoken:
+                        spoken = "The local model didn't respond. You can still use the built-in tools."
+                elif llm_cfg["provider"] == "tools":
+                    spoken = "No language model is connected. I can still calculate, tell the time, and manage tasks."
+                else:
+                    spoken = f"I am Nexus AI. You said: '{clean_text}'. How can I help you today?"
 
     if not spoken and executed_tools:
         for tc in reversed(executed_tools):
@@ -1535,10 +1598,19 @@ def index_page():
     return {"message": "AI Assistant running on localhost:8000."}
 
 
+@app.get("/ready")
+def ready(response: Response):
+    """Release gate. Credential validity is tested separately by the live smoke test."""
+    checks = readiness()
+    ok = all(checks.values())
+    response.status_code = 200 if ok else 503
+    return {"ready": ok, "checks": checks}
+
+
 @app.get("/health")
 @app.get("/api/health")
 def health_check(response: Response):
-    """Production health & readiness probe for cloud PostgreSQL, Redis, Deepgram, and Nemotron 3 Ultra."""
+    """Storage health and configured provider capabilities."""
     from db.models import is_postgres_active
 
     db_status = "ok"
@@ -1557,12 +1629,20 @@ def health_check(response: Response):
     deepgram_ready = bool(resolve_deepgram_api_key())
     openai_api_ready = bool(llm_cfg.get("openai_api_key"))
     is_healthy = db_status == "ok" and redis_status["connected"]
+    local = os.getenv("NEXUS_LOCAL") == "1"
+    stt_model = os.getenv("DEEPGRAM_STT_MODEL", "flux-general-en")
+    tts_model = os.getenv("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en")
+    if local:
+        stt_model = os.getenv("WHISPER_MODEL_SIZE", "tiny.en")
+        tts_model = "windows-sapi" if os.name == "nt" else "browser"
+    elif not deepgram_ready and openai_api_ready:
+        stt_model, tts_model = "whisper-1", "tts-1"
     if not is_healthy:
         response.status_code = 503
     return {
         "status": "healthy" if is_healthy else "degraded",
         "database": db_status,
-        "database_backend": "postgresql" if is_postgres_active() else "sqlite-test",
+        "database_backend": "postgresql" if is_postgres_active() else ("sqlite" if local else "sqlite-test"),
         "table_count": table_count,
         "redis": {key: value for key, value in redis_status.items() if key != "error"},
         "llm_provider": llm_cfg.get("provider"),
@@ -1570,9 +1650,9 @@ def health_check(response: Response):
         "llm_ready": llm_cfg.get("configured", False),
         "openai_api_ready": openai_api_ready,
         "deepgram_ready": deepgram_ready,
-        "stt_model": os.environ.get("DEEPGRAM_STT_MODEL", "flux-general-en") if deepgram_ready else ("whisper-1" if openai_api_ready else "flux-general-en"),
-        "tts_model": os.environ.get("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en") if deepgram_ready else ("tts-1" if openai_api_ready else "aura-2-andromeda-en"),
-        "orchestrator": "langgraph",
+        "stt_model": stt_model,
+        "tts_model": tts_model,
+        "orchestrator": "classic" if local else "langgraph",
         "service": "AI Assistant",
         "version": "1.0.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1591,6 +1671,8 @@ def get_current_user_optional(authorization: Optional[str] = Header(None)) -> Op
 
 
 def _request_user_id(request: Request, authorization: Optional[str]) -> str:
+    if hasattr(request.state, "authenticated_id"):
+        return request.state.authenticated_id
     user = get_current_user_optional(authorization)
     return user["id"] if user else request.state.guest_user_id
 
@@ -1601,6 +1683,8 @@ def auth_signup(req: SignupRequest):
     """Register a new user account."""
     if len(req.username.strip()) < 3:
         raise HTTPException(status_code=400, detail="Username must be at least 3 characters.")
+    if production() and len(req.password) < 12:
+        raise HTTPException(400, "Password must be at least 12 characters.")
     if len(req.password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     user = db_create_user(req.username, req.password, req.email)
@@ -1685,6 +1769,10 @@ def _google_oauth_configured() -> Tuple[bool, str, str]:
 def _resolve_google_redirect_uri(request: Request) -> str:
     """Resolve the OAuth redirect URI from environment or automatically from incoming request host."""
     env_uri = os.environ.get("GOOGLE_REDIRECT_URI", "").strip()
+    if production():
+        if not env_uri.startswith("https://"):
+            raise HTTPException(503, "Google sign-in is unavailable.")
+        return env_uri
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost:8000"
     proto = request.headers.get("x-forwarded-proto") or ("https" if "vercel" in host or "onrender" in host or not host.startswith(("localhost", "127.0.0.1")) else "http")
     is_local_host = host.startswith(("localhost", "127.0.0.1"))
@@ -1767,8 +1855,7 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
             timeout=15.0,
         )
         if token_resp.status_code != 200:
-            safe_err = html.escape(token_resp.text[:300])
-            return HTMLResponse(f"<html><body><h3>Failed to exchange token with Google: {safe_err}</h3></body></html>")
+            return HTMLResponse("Google sign-in failed. Please try again.", status_code=502)
 
         tokens = token_resp.json()
         access_token = tokens["access_token"]
@@ -1844,9 +1931,8 @@ def google_auth_callback(request: Request, code: Optional[str] = None, state: Op
         </body>
         </html>
         """, headers={"Cache-Control": "no-store"})
-    except Exception as e:
-        safe_exc = html.escape(str(e))
-        return HTMLResponse(f"<html><body><h3>Error during Google connection: {safe_exc}</h3></body></html>")
+    except Exception:
+        return HTMLResponse("Google sign-in failed. Please try again.", status_code=502)
 
 
 @app.get("/api/auth/google/status")
@@ -1875,21 +1961,14 @@ def google_auth_disconnect(authorization: Optional[str] = Header(None)):
 
 
 # --- LiveKit WebRTC Real-Time Endpoints ---
-def _get_clean_livekit_creds() -> Tuple[str, str, str]:
-    """Return stripped LiveKit URL, API key, and secret without accidental whitespace or quotes."""
-    return (
-        os.environ.get("LIVEKIT_URL", "").strip().strip('"').strip("'").strip(),
-        os.environ.get("LIVEKIT_API_KEY", "").strip().strip('"').strip("'").strip(),
-        os.environ.get("LIVEKIT_API_SECRET", "").strip().strip('"').strip("'").strip(),
-    )
-
-
 @app.get("/api/livekit/status")
 def livekit_status():
     """Check if LiveKit WebRTC is configured."""
     url, key, secret = _get_clean_livekit_creds()
     return {
-        "configured": bool(url and key and secret),
+        "configured": bool(url and key and secret) and (not production() or (not configuration_errors() and worker_ready())),
+        "requires_auth": production(),
+        "local_voice": os.getenv("NEXUS_LOCAL") == "1",
         "url": url if url else None,
     }
 
@@ -1904,6 +1983,8 @@ def livekit_token(
     """Mint a WebRTC access token for LiveKit client."""
     url, key, secret = _get_clean_livekit_creds()
 
+    if production() and (configuration_errors() or not worker_ready()):
+        raise HTTPException(503, "Voice service unavailable.")
     if not (url and key and secret):
         return {
             "success": False,
@@ -1915,11 +1996,6 @@ def livekit_token(
     user_id = user["id"] if user else None
     user_name = user["username"] if user else (name or os.environ.get("USER_NAME", "").strip() or "User")
 
-    connected_email = ""
-    if user_id:
-        from db.models import db_get_user_oauth
-        oauth_record = db_get_user_oauth(user_id=str(user_id))
-        connected_email = oauth_record.get("email") if oauth_record else ""
     bound_user_id = str(user_id) if user_id else request.state.guest_user_id
 
     room_name = f"voice-{secrets.token_urlsafe(18)}"
@@ -1929,7 +2005,6 @@ def livekit_token(
     metadata_dict = {
         "user_id": bound_user_id,
         "session_id": effective_session_id,
-        "email": connected_email or (user.get("email", "") if user else ""),
         "name": user_name,
     }
 
@@ -1940,7 +2015,8 @@ def livekit_token(
             .with_identity(participant_id)
             .with_name(user_name)
             .with_metadata(json.dumps(metadata_dict))
-            .with_grants(api.VideoGrants(room_join=True, room=room_name))
+            .with_ttl(timedelta(minutes=10))
+            .with_grants(api.VideoGrants(room_join=True, room=room_name, can_update_own_metadata=False))
             .to_jwt()
         )
         return {
@@ -1955,8 +2031,8 @@ def livekit_token(
         logger.error(f"Failed to generate LiveKit token: {e}")
         return {
             "success": False,
-            "error": str(e),
-            "message": f"Could not create LiveKit token: {e}",
+            "error": "LiveKit unavailable",
+            "message": "Could not create LiveKit token.",
         }
 
 
@@ -2064,6 +2140,8 @@ async def chat_endpoint(req: ChatRequest, request: Request, authorization: Optio
                 user_id=user_id,
                 client_handles_urls=True,
             )
+            if lg_res.get("status") == "unconfigured":
+                raise HTTPException(503, "Chat model unavailable.")
             latency = (time.time() - t0) * 1000.0
 
             reply_txt = lg_res.get("reply", "")
@@ -2265,7 +2343,10 @@ async def get_checkpoint_endpoint(session_id: str):
 async def persistence_health_endpoint():
     """Validate persistence layers: SQLite WAL status, checkpointer connectivity, and record counts."""
     from agent.persistence import health_check_persistence
-    return health_check_persistence()
+    result = await asyncio.to_thread(health_check_persistence)
+    if production():
+        result.pop("record_counts", None)
+    return result
 
 
 class ScreeningCheckRequest(BaseModel):
@@ -2370,7 +2451,7 @@ async def realtime_updates_stream(request: Request):
                 "type": "CONNECTED",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "recent_updates": _RECENT_UPDATES[-10:],
-                "model": os.environ.get("OPENAI_MODEL", OPENAI_MODEL),
+                "model": resolve_llm_config()["model"],
             }
             yield f"event: connected\ndata: {json.dumps(init_payload)}\n\n"
 
@@ -2401,6 +2482,18 @@ async def stt_endpoint(file: UploadFile = File(...)):
     """Transcribe uploaded speech audio via Deepgram REST API (primary) or OpenAI Whisper API fallback."""
     from agent.llm_config import is_openai_api_key
 
+    if os.getenv("NEXUS_LOCAL") == "1":
+        from agent.local_voice import transcribe_audio_local
+
+        audio = await file.read(5 * 1024 * 1024 + 1)
+        if not audio or len(audio) > 5 * 1024 * 1024:
+            raise HTTPException(400, "Record a short clip of up to 5 MB.")
+        model = os.getenv("WHISPER_MODEL_SIZE", "tiny.en")
+        text = await asyncio.to_thread(transcribe_audio_local, audio, model)
+        if not text:
+            return {"success": False, "text": "", "error": "I didn't catch that. Click the mic, wait for Listening, then speak and click again."}
+        return {"success": True, "text": text, "model": model, "provider": "faster-whisper"}
+
     deepgram_key = resolve_deepgram_api_key()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     has_openai = is_openai_api_key(openai_key)
@@ -2408,7 +2501,9 @@ async def stt_endpoint(file: UploadFile = File(...)):
     if not deepgram_key and not has_openai:
         return {"success": False, "text": "", "error": "DEEPGRAM_API_KEY or OpenAI API key is not configured."}
 
-    content = await file.read()
+    content = await file.read(5 * 1024 * 1024 + 1)
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(413, "Audio exceeds 5 MiB.")
     if not content:
         return {"success": False, "text": "", "error": "Empty audio payload."}
 
@@ -2444,7 +2539,7 @@ async def stt_endpoint(file: UploadFile = File(...)):
         except Exception as e:
             logger.error(f"Deepgram STT error: {e}")
             if not has_openai:
-                return {"success": False, "text": "", "error": f"Deepgram STT failed: {e}"}
+                return {"success": False, "text": "", "error": "Deepgram STT failed."}
 
     if has_openai:
         try:
@@ -2459,7 +2554,7 @@ async def stt_endpoint(file: UploadFile = File(...)):
             return {"success": False, "text": "", "error": "No speech detected in audio."}
         except Exception as e:
             logger.error(f"OpenAI Whisper STT error: {e}")
-            return {"success": False, "text": "", "error": f"OpenAI Whisper STT failed: {e}"}
+            return {"success": False, "text": "", "error": "OpenAI Whisper STT failed."}
 
     return {"success": False, "text": "", "error": "Could not transcribe speech from audio."}
 
@@ -2468,6 +2563,21 @@ async def stt_endpoint(file: UploadFile = File(...)):
 async def tts_endpoint(req: TTSRequest):
     """Synthesize speech audio via Deepgram Aura REST API (primary) or OpenAI TTS API fallback."""
     from agent.llm_config import is_openai_api_key
+
+    if os.getenv("NEXUS_LOCAL") == "1":
+        from agent.local_voice import synthesize_windows_wav
+
+        text = req.text.strip()
+        if not text or len(text) > 4000:
+            raise HTTPException(400, "Speech requires 1 to 4000 characters.")
+        if os.name == "nt":
+            try:
+                audio = await asyncio.to_thread(synthesize_windows_wav, text)
+                return {"success": True, "audio_base64": base64.b64encode(audio).decode("ascii"),
+                        "format": "wav", "provider": "windows-sapi"}
+            except Exception:
+                logger.exception("Windows Speech unavailable, requesting browser speech")
+        return {"success": False, "provider": "browser", "error": "Use browser speech synthesis."}
 
     deepgram_key = resolve_deepgram_api_key()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -2509,7 +2619,7 @@ async def tts_endpoint(req: TTSRequest):
         except Exception as e:
             logger.error(f"Deepgram Aura TTS error: {e}")
             if not has_openai:
-                return {"success": False, "audio_base64": "", "format": "mp3", "error": f"Deepgram TTS failed: {e}"}
+                return {"success": False, "audio_base64": "", "format": "mp3", "error": "Deepgram TTS failed."}
 
     if has_openai:
         try:
@@ -2527,7 +2637,7 @@ async def tts_endpoint(req: TTSRequest):
             return {"success": True, "audio_base64": b64, "format": "mp3", "model": "tts-1", "provider": "openai"}
         except Exception as e:
             logger.error(f"OpenAI TTS error: {e}")
-            return {"success": False, "audio_base64": "", "format": "mp3", "error": f"OpenAI TTS failed: {e}"}
+            return {"success": False, "audio_base64": "", "format": "mp3", "error": "OpenAI TTS failed."}
 
     return {"success": False, "audio_base64": "", "format": "mp3", "error": "TTS unavailable."}
 
@@ -2535,6 +2645,10 @@ async def tts_endpoint(req: TTSRequest):
 # --- WebSocket Streaming Voice Channel ---
 @app.websocket("/ws/voice/{session_id}")
 async def voice_websocket(websocket: WebSocket, session_id: str, token: Optional[str] = None):
+    if production():
+        # Production realtime voice uses short-lived LiveKit grants.
+        await websocket.close(code=1008)
+        return
     auth_header = f"Bearer {token}" if token else websocket.headers.get("authorization")
     try:
         ws_user = get_current_user_optional(auth_header)

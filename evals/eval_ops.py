@@ -14,7 +14,7 @@ from agent.llm_config import resolve_deepgram_api_key, resolve_llm_config
 from agent.redis_store import redis_health_check
 
 
-def run_ops_eval(harness: EvalHarness) -> Dict[str, Any]:
+def run_ops_eval(harness: EvalHarness, *, offline: bool = False) -> Dict[str, Any]:
     # 1. Database connectivity & concurrency check (PostgreSQL pool or test SQLite WAL)
     db_concurrency_ok = False
     try:
@@ -43,7 +43,8 @@ def run_ops_eval(harness: EvalHarness) -> Dict[str, Any]:
     llm_cfg = resolve_llm_config()
     llm_ready = bool(llm_cfg.get("configured"))
     deepgram_ready = bool(resolve_deepgram_api_key())
-    livekit_ready = bool(os.environ.get("LIVEKIT_URL") and os.environ.get("LIVEKIT_API_KEY"))
+    from agent.llm_config import livekit_credentials
+    livekit_ready = all(livekit_credentials())
 
     harness.record_test(
         "eval_ops",
@@ -54,9 +55,12 @@ def run_ops_eval(harness: EvalHarness) -> Dict[str, Any]:
     )
     harness.record_test("eval_ops", "Database Tables Integrity", tables_ok, tables_ok, f"{len(required_tables)} essential tables verified")
     harness.record_test("eval_ops", "Redis Memory & Confirmation Store", redis_ok, redis_ok, f"backend={redis_status.get('backend')}")
-    harness.record_test("eval_ops", "Nemotron 3 Ultra LLM Readiness", llm_ready, llm_ready, f"{llm_cfg.get('provider')} ({llm_cfg.get('model')})")
-    harness.record_test("eval_ops", "Deepgram Flux & Aura Audio", deepgram_ready, deepgram_ready, "DEEPGRAM_API_KEY active")
-    harness.record_test("eval_ops", "LiveKit Cloud WebRTC", livekit_ready, livekit_ready, "LiveKit credentials active")
+    if offline:
+        print("  [SKIP] Offline run excludes LLM, Deepgram and LiveKit configuration checks.")
+    else:
+        harness.record_test("eval_ops", "LLM configuration", llm_ready, llm_ready, f"{llm_cfg['provider']} ({llm_cfg['model']})")
+        harness.record_test("eval_ops", "Deepgram configuration", deepgram_ready, deepgram_ready, f"Key configured={deepgram_ready}")
+        harness.record_test("eval_ops", "LiveKit configuration", livekit_ready, livekit_ready, f"Credentials configured={livekit_ready}")
 
     return {
         "database_backend": "postgresql" if is_postgres_active() else "sqlite-test",

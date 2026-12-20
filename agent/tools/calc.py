@@ -98,6 +98,8 @@ def calculator(expression: str) -> Dict[str, Any]:
     raw = re.sub(r"[?.]+$", "", raw).strip()
     raw = re.sub(r"[$₹]", "", raw)
     raw = re.sub(r"(?<=\d),(?=\d{3}\b)", "", raw)
+    for word, symbol in (("plus", "+"), ("minus", "-"), ("times", "*"), ("divided by", "/")):
+        raw = re.sub(rf"\b{word}\b", symbol, raw, flags=re.IGNORECASE)
 
     # "X% off Y" or "X percent discount on Y" -> "(Y * (1 - (X/100)))"
     raw = re.sub(

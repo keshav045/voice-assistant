@@ -225,7 +225,10 @@ def test_fastapi_langsmith_status_endpoint(client):
 
 
 def test_langsmith_dynamic_callback_activation(monkeypatch):
+    from unittest.mock import Mock
     from agent.tracing import get_active_callbacks, is_langsmith_enabled
+
+    monkeypatch.setattr("langchain_core.tracers.langchain.get_client", Mock())
 
     # Initially false without key
     monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")

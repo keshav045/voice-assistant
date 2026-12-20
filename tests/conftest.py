@@ -11,12 +11,19 @@ _TEST_DB_PATH = os.path.join(_TEST_TEMP_DIR, "test_voice_assistant.db")
 _TEST_CHECKPOINTS_PATH = os.path.join(_TEST_TEMP_DIR, "test_checkpoints.sqlite")
 
 # Bind test DB paths BEFORE any application/db modules are imported during test collection.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["LANGSMITH_TRACING"] = "false"
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["NEXUS_TEST_ALLOW_CLOUD"] = "0"
+os.environ["NEXUS_LOCAL"] = "0"
+os.environ["ENVIRONMENT"] = "test"
+os.environ["NEXUS_DISABLE_DESKTOP_SIDE_EFFECTS"] = "1"
 os.environ["NEXUS_TEST_DB_PATH"] = _TEST_DB_PATH
 os.environ["DB_PATH"] = _TEST_DB_PATH
 os.environ["SQLITE_DB_PATH"] = _TEST_DB_PATH
 os.environ["NEXUS_TEST_CHECKPOINTS_DB_PATH"] = _TEST_CHECKPOINTS_PATH
 os.environ["CHECKPOINTS_DB_PATH"] = _TEST_CHECKPOINTS_PATH
-os.environ.setdefault("NEXUS_TEST_USE_FAKEREDIS", "1")
+os.environ["NEXUS_TEST_USE_FAKEREDIS"] = "1"
 os.environ.setdefault("DEFAULT_TIMEZONE", "Asia/Kolkata")
 
 # Isolate unit tests from live .env API keys so tests never hit paid/rate-limited cloud APIs unless opted in via monkeypatch
@@ -30,6 +37,12 @@ for _k in (
     "FALLBACK_LLM_MODEL",
     "GOOGLE_CLIENT_ID",
     "GOOGLE_CLIENT_SECRET",
+    "SENDER_APP_PASSWORD",
+    "LANGSMITH_API_KEY",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+    "LIVEKIT_URL",
+    "LLM_PROVIDER",
 ):
     os.environ[_k] = ""
 

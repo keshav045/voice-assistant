@@ -18,11 +18,11 @@ def check_promotion_readiness(report: Dict[str, Any]) -> bool:
     is_promotable = (pass_rate >= min_pass_rate) and (failed <= max_allowed_failures)
 
     print("=" * 64)
-    print("  PRODUCTION PROMOTION GATE CHECK")
+    print("  EVALUATION QUALITY CHECK")
     print("=" * 64)
     print(f"  Current Pass Rate: {pass_rate}% (Minimum Required: {min_pass_rate}%)")
     print(f"  Failed Tests:      {failed} (Maximum Allowed: {max_allowed_failures})")
-    print(f"  PROMOTION STATUS:  {'[PASS] APPROVED FOR PRODUCTION' if is_promotable else '[FAIL] BLOCKED (Quality Gate Failed)'}")
+    print(f"  QUALITY STATUS:    {'[PASS] EVALUATIONS PASSED. VERIFY RELEASE READINESS SEPARATELY.' if is_promotable else '[FAIL] BLOCKED (Quality Gate Failed)'}")
     print("=" * 64)
 
     return is_promotable

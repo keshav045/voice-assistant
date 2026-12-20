@@ -9,6 +9,7 @@
 
 let audioOutputEnabled = true;
 let currentAuthTab = "login";
+let requiresAuth = false;
 let authToken = localStorage.getItem("nexus_auth_token") || "";
 let currentUser = null;
 let currentSessionId = newChatId();
@@ -19,12 +20,12 @@ let audioRequestVersion = 0;
 let isSpeaking = false;
 
 // --- Initialization ---
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   checkLiveKitStatus();
-  checkAuthStatus();
+  initRealtimeStream();
+  await checkAuthStatus();
   loadHistory();
   checkGmailStatus();
-  initRealtimeStream();
 });
 
 // --- Real-Time SSE Updates & Telemetry ---
@@ -100,6 +101,10 @@ async function fetchJsonWithRetry(url, fetchOptions = {}, retryOptions = {}) {
       throw new Error(`Invalid server response (HTTP ${res.status}): ${trimmed.slice(0, 80)}`);
     }
 
+    if (res.status === 401 && requiresAuth && !url.startsWith("/api/auth/")) {
+      if (authToken) await checkAuthStatus();
+      if (!authToken) openAuthModal("login");
+    }
     if (!res.ok) {
       throw new Error(parsed?.detail || parsed?.error || parsed?.message || `Server returned HTTP ${res.status}`);
     }
@@ -298,6 +303,7 @@ async function checkAuthStatus() {
       headers: token ? { "Authorization": `Bearer ${token}` } : {}
     });
     const data = await res.json();
+    if (token !== authToken) return;
     if (data.authenticated && data.user) {
       currentUser = data.user;
       if (data.token) {
@@ -367,6 +373,11 @@ function closeAuthModal() {
 
 function switchAuthTab(tab) {
   currentAuthTab = tab;
+  const password = document.getElementById("auth-password");
+  if (password) {
+    password.minLength = tab === "signup" ? (requiresAuth ? 12 : 6) : 1;
+    password.placeholder = tab === "signup" ? "At least " + password.minLength + " characters" : "Password";
+  }
   const loginTab = document.getElementById("tab-login-btn");
   const signupTab = document.getElementById("tab-signup-btn");
   const title = document.getElementById("auth-modal-title");
@@ -631,6 +642,7 @@ function newChatId() {
 
 function setChatSession(sessionId) {
   chatViewVersion++;
+  cancelRecording();
   _chatRequestInFlight = false;
   _lastUserBubble = { text: "", at: 0 };
   stopSpeaking();
@@ -711,9 +723,70 @@ function escapeJs(str) {
   return String(str).replace(/'/g, "\\'").replace(/"/g, '\\"');
 }
 
-// --- LiveKit WebRTC Voice Controls ---
+// --- Voice controls ---
+let localVoice = false;
+let recording = null;
+
 function toggleMicrophone() {
-  toggleLiveKitConnection();
+  if (!localVoice) return toggleLiveKitConnection();
+  if (recording?.recorder?.state === "recording") return recording.recorder.stop();
+  if (!recording && !_chatRequestInFlight) recordLocalTurn();
+}
+
+function cancelRecording() {
+  const turn = recording;
+  if (!turn) return;
+  recording = null;
+  clearTimeout(turn.timer);
+  turn.controller.abort();
+  if (turn.recorder?.state === "recording") turn.recorder.stop();
+  turn.stream?.getTracks().forEach(track => track.stop());
+  updateMicUI("idle");
+}
+
+async function recordLocalTurn() {
+  stopSpeaking();
+  const turn = { controller: new AbortController() };
+  recording = turn;
+  updateMicUI("connecting");
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (recording !== turn) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    turn.stream = stream;
+    const recorder = turn.recorder = new MediaRecorder(stream);
+    const chunks = [];
+    recorder.ondataavailable = event => chunks.push(event.data);
+    await new Promise((resolve, reject) => {
+      recorder.onstop = resolve;
+      recorder.onerror = () => reject(new Error("Recording failed."));
+      recorder.start();
+      updateMicUI("connected");
+      turn.timer = setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, 30000);
+    });
+    if (recording !== turn) return;
+    stream.getTracks().forEach(track => track.stop());
+    updateMicUI("connecting");
+    const form = new FormData();
+    form.append("file", new Blob(chunks, { type: recorder.mimeType }), "voice");
+    const result = await fetchJsonWithRetry("/api/stt", {
+      headers: authToken ? { Authorization: "Bearer " + authToken } : {},
+      method: "POST", body: form, signal: turn.controller.signal
+    });
+    if (recording !== turn) return;
+    if (!result.success || !result.text?.trim()) throw new Error(result.error || "No speech detected.");
+    cancelRecording();
+    submitChatTurn(result.text);
+  } catch (error) {
+    if (recording !== turn) return;
+    cancelRecording();
+    document.getElementById("voice-hint").textContent = turn.stream
+      ? error.message : "Allow microphone access in a browser that supports recording.";
+  }
 }
 
 function updateMicUI(state) {
@@ -749,6 +822,21 @@ function updateMicUI(state) {
     micBtn.title = "Connect LiveKit Voice Stream";
     if (chatInput) chatInput.placeholder = "Ask anything or speak with LiveKit...";
   }
+  if (localVoice) {
+    const active = state === "connected";
+    const busy = state === "connecting";
+    const label = active ? "Stop and send" : busy ? "Processing voice…" : "Record voice";
+    micBtn.title = label;
+    micBtn.setAttribute("aria-label", label);
+    micBtn.setAttribute("aria-pressed", String(active));
+    document.getElementById("livekit-connect-btn-label").textContent = label;
+    document.getElementById("livekit-status-pill").textContent = active ? "Listening" : busy ? "Processing…" : "Ready";
+    if (micIcon && active) micIcon.innerText = "stop";
+    document.getElementById("voice-hint").textContent = active
+      ? "Listening. Click to send or press Escape to cancel. Stops after 30 seconds."
+      : busy ? "Press Escape to cancel." : "Click the mic to record, then click again to send.";
+    if (chatInput) chatInput.placeholder = active ? "Listening…" : "Ask anything or record a message…";
+  }
 }
 
 // --- Audio Spoken Output Toggle ---
@@ -780,6 +868,7 @@ function handleChatInput(event) {
 
 // Global Escape key listener to stop speaking immediately
 window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") cancelRecording();
   if (e.key === "Escape" && isSpeaking) {
     stopSpeaking();
   }
@@ -842,6 +931,7 @@ function showOpenTabToast(url, label) {
 }
 
 async function submitChatTurn(textOverride) {
+  if (requiresAuth && !authToken) return openAuthModal("login");
   if (_chatRequestInFlight) return;
   const version = chatViewVersion;
   const sessionId = currentSessionId;
@@ -850,7 +940,8 @@ async function submitChatTurn(textOverride) {
   const userText = (textOverride || (inputEl ? inputEl.value : "")).trim();
   if (!userText) return;
 
-  if (inputEl) inputEl.value = "";
+  cancelRecording();
+  if (inputEl && !textOverride) inputEl.value = "";
 
   appendUserBubble(userText);
 
@@ -983,6 +1074,7 @@ function setSpeakingState(speaking) {
 
 function stopSpeaking() {
   audioRequestVersion++;
+  if (localVoice && window.speechSynthesis) window.speechSynthesis.cancel();
   if (currentAudio) {
     try {
       currentAudio.pause();
@@ -1003,12 +1095,19 @@ async function playSpokenAudio(text) {
   try {
     const res = await fetch("/api/tts", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(authToken ? { Authorization: "Bearer " + authToken } : {}) },
       body: JSON.stringify({ text: text, voice: "alloy" })
     });
     const data = await res.json();
     if (version !== audioRequestVersion || !audioOutputEnabled) return;
-    if (data.success && data.audio_base64) {
+    if (data.provider === "browser" && window.speechSynthesis) {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.onend = utterance.onerror = () => {
+        if (version === audioRequestVersion) setSpeakingState(false);
+      };
+      setSpeakingState(true);
+      window.speechSynthesis.speak(utterance);
+    } else if (data.success && data.audio_base64) {
       const audioFmt = data.format || "mp3";
       const audio = new Audio(`data:audio/${audioFmt};base64,` + data.audio_base64);
       currentAudio = audio;
@@ -1418,6 +1517,13 @@ let isLiveKitConnecting = false;
 async function checkLiveKitStatus() {
   try {
     const data = await fetchJsonWithRetry("/api/livekit/status", {}, { maxRetries: 1, retryDelayMs: 2000 });
+    requiresAuth = Boolean(data.requires_auth);
+    if (data.local_voice) {
+      localVoice = true;
+      document.getElementById("voice-engine").textContent = "Local Whisper";
+      updateMicUI("idle");
+      return;
+    }
     const pill = document.getElementById("livekit-status-pill");
     if (pill) {
       if (data.configured) {
@@ -1442,6 +1548,7 @@ async function toggleLiveKitConnection() {
 }
 
 async function connectLiveKit() {
+  if (requiresAuth && !authToken) return openAuthModal("login");
   if (isLiveKitConnecting) return;
   if (typeof LivekitClient === "undefined") {
     alert("LiveKit client library is loading. Please check your internet connection and try again.");

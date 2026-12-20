@@ -3,11 +3,22 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: nexus_voice_assistant
+    init: true
+    stop_grace_period: 35s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:8000"
+      - "127.0.0.1:${PORT:-8000}:8000"
     environment:
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - RELOAD=false
+      - LIVEKIT_IDLE_PROCESSES=0
+      - LIVEKIT_WORKER_HEALTH_URL=${LIVEKIT_WORKER_HEALTH_URL:-}
+      - DEFAULT_TIMEZONE=${DEFAULT_TIMEZONE:-Asia/Kolkata}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - NVIDIA_API_KEY=${NVIDIA_API_KEY:-}
@@ -17,27 +28,21 @@ services:
       - OPENAI_FALLBACK_MODEL=${OPENAI_FALLBACK_MODEL:-gpt-4o-mini}
       - USE_LANGGRAPH=${USE_LANGGRAPH:-true}
       - USE_LANGGRAPH_VOICE=${USE_LANGGRAPH_VOICE:-true}
-      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY}
+      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY:-}
       - DEEPGRAM_STT_MODEL=${DEEPGRAM_STT_MODEL:-flux-general-en}
       - DEEPGRAM_REST_STT_MODEL=${DEEPGRAM_REST_STT_MODEL:-nova-3}
       - DEEPGRAM_TTS_MODEL=${DEEPGRAM_TTS_MODEL:-aura-2-andromeda-en}
       - TURN_DETECTION=${TURN_DETECTION:-stt}
-      - DATABASE_URL=${DATABASE_URL}
-      - REDIS_URL=${REDIS_URL}
-      - LIVEKIT_URL=${LIVEKIT_URL}
-      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
-      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - REDIS_URL=${REDIS_URL:-}
+      - LIVEKIT_URL=${LIVEKIT_URL:-}
+      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY:-}
+      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET:-}
       - START_LIVEKIT_WORKER=${START_LIVEKIT_WORKER:-true}
       - NEXUS_INTERNAL_API_KEY=${NEXUS_INTERNAL_API_KEY:-}
-      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
-      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
-      - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI:-}
       - PORT=8000
       - HOST=0.0.0.0
       - LOG_LEVEL=${LOG_LEVEL:-info}
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 5s

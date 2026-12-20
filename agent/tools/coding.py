@@ -1,5 +1,7 @@
 """Opt-in Python runner for trusted local use."""
 
+from agent.production import production
+
 import ast
 import os
 import subprocess
@@ -16,7 +18,7 @@ def run_python_code(code: str) -> Dict[str, Any]:
     Returns:
         Dict with success status, stdout output, and spoken summary.
     """
-    if os.environ.get("ENABLE_HOST_PYTHON", "").strip().lower() not in {"1", "true", "yes"}:
+    if production() or os.environ.get("ENABLE_HOST_PYTHON", "").strip().lower() not in {"1", "true", "yes"}:
         return {"success": False, "error": "Host Python execution is disabled.",
                 "spoken": "Python execution is disabled. I can help write or explain the code."}
 

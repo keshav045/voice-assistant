@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.redis_store import (
@@ -73,9 +73,10 @@ def get_postgres_url() -> str:
     return ""
 
 
-def _is_test_sqlite_allowed() -> bool:
+def _is_sqlite_allowed() -> bool:
     return bool(
-        os.environ.get("NEXUS_TEST_DB_PATH")
+        os.environ.get("NEXUS_LOCAL") == "1"
+        or os.environ.get("NEXUS_TEST_DB_PATH")
         or os.environ.get("PYTEST_CURRENT_TEST")
         or DB_PATH != _INITIAL_DB_PATH
     )
@@ -225,24 +226,34 @@ def _resolve_db_path() -> str:
     )
 
 
+class _SQLiteConnection(sqlite3.Connection):
+    """Release file handles after the transaction, including on rollback."""
+
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def get_db_connection() -> Any:
-    """Return an active PostgreSQL connection (production) or isolated test SQLite connection (pytest)."""
+    """Use PostgreSQL in production or SQLite in explicit local and test runs."""
     pg_url = get_postgres_url()
     if pg_url:
         pool = _get_pg_pool(pg_url)
         return _PgConnectionWrapper(pool)
 
-    if not _is_test_sqlite_allowed():
+    if not _is_sqlite_allowed():
         raise RuntimeError(
             "DATABASE_URL (PostgreSQL connection URL) is required. "
-            "Set DATABASE_URL=postgresql://... to connect to Neon, Supabase, or Render PostgreSQL."
+            "Set DATABASE_URL=postgresql://... or run python run_server.py --local for development."
         )
 
     active_path = _resolve_db_path()
     db_dir = os.path.dirname(os.path.abspath(active_path))
     if db_dir and not os.path.exists(db_dir):
         os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(active_path, timeout=30.0, check_same_thread=False)
+    conn = sqlite3.connect(active_path, timeout=30.0, check_same_thread=False, factory=_SQLiteConnection)
     conn.row_factory = sqlite3.Row
     try:
         if not IS_SERVERLESS:
@@ -886,6 +897,10 @@ def db_get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 
+def _session_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def db_create_session_token(user_id: str) -> str:
     """Generate and store an authentication token."""
     token = secrets.token_urlsafe(32)
@@ -893,7 +908,7 @@ def db_create_session_token(user_id: str) -> str:
     with get_db_connection() as conn:
         conn.execute(
             "INSERT INTO user_tokens (token, user_id, created_at) VALUES (?, ?, ?)",
-            (token, user_id, now),
+            (_session_digest(token), user_id, now),
         )
         conn.commit()
     return token
@@ -905,8 +920,8 @@ def db_get_user_from_token(token: str) -> Optional[Dict[str, Any]]:
         return None
     with get_db_connection() as conn:
         cur = conn.execute(
-            "SELECT u.id, u.username, u.email, u.created_at FROM users u JOIN user_tokens t ON u.id = t.user_id WHERE t.token = ?",
-            (token,),
+            "SELECT u.id, u.username, u.email, u.created_at FROM users u JOIN user_tokens t ON u.id = t.user_id WHERE t.token = ? AND t.created_at >= ?",
+            (_session_digest(token), (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()),
         )
         row = cur.fetchone()
         return dict(row) if row else None
@@ -915,7 +930,7 @@ def db_get_user_from_token(token: str) -> Optional[Dict[str, Any]]:
 def db_delete_session_token(token: str) -> bool:
     """Invalidate session token on logout."""
     with get_db_connection() as conn:
-        cur = conn.execute("DELETE FROM user_tokens WHERE token = ?", (token,))
+        cur = conn.execute("DELETE FROM user_tokens WHERE token = ?", (_session_digest(token),))
         conn.commit()
         return cur.rowcount > 0
 
@@ -1217,7 +1232,7 @@ def db_delete_user_oauth(user_id: Optional[str] = None, provider: str = "google"
 
 
 # Auto-initialize when a database URL or test DB path is active
-if is_postgres_active() or _is_test_sqlite_allowed():
+if is_postgres_active() or _is_sqlite_allowed():
     try:
         init_db()
     except Exception as _init_err:

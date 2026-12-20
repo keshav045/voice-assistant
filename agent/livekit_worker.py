@@ -29,7 +29,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from dotenv import load_dotenv
-load_dotenv(override=("pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ))
+load_dotenv(override=False)
 
 import httpx
 from livekit import agents, rtc
@@ -113,7 +113,7 @@ def _get_backend_client() -> httpx.AsyncClient:
     """Return a shared non-SSL AsyncClient for localhost SSE updates without blocking the event loop."""
     global _BACKEND_HTTP_CLIENT
     if _BACKEND_HTTP_CLIENT is None or _BACKEND_HTTP_CLIENT.is_closed:
-        _BACKEND_HTTP_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(1.0), verify=False)
+        _BACKEND_HTTP_CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(1.0))
     return _BACKEND_HTTP_CLIENT
 
 

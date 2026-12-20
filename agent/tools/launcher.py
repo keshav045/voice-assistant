@@ -128,6 +128,8 @@ APP_SITES: Dict[str, Dict[str, Any]] = {
 
 def launch_in_browser(url: str, browser: Optional[str] = None) -> bool:
     """Launch a URL in Chrome, Microsoft Edge, or the default system browser."""
+    if os.getenv("NEXUS_DISABLE_DESKTOP_SIDE_EFFECTS") == "1":
+        return True
     b_clean = (browser or "").strip().lower()
 
     # Try Google Chrome
@@ -307,7 +309,8 @@ def open_app(
     # or if there's a search query: prioritize browser
     user_wants_browser = bool(browser_pref or clean_query or not windows_cmd)
 
-    if not user_wants_browser and windows_cmd and sys.platform.startswith("win"):
+    if (launch_browser and not user_wants_browser and windows_cmd and sys.platform.startswith("win")
+            and os.getenv("NEXUS_DISABLE_DESKTOP_SIDE_EFFECTS") != "1"):
         # Check if desktop application exists
         if is_windows_app_installed(windows_cmd):
             try:

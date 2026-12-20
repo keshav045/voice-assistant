@@ -67,9 +67,14 @@ def test_transcribe_silent_audio():
     assert res == ""
 
 
-def test_push_to_talk_stop_event():
-    # Setting stop_event immediately should return empty or near-empty array without hanging
+def test_push_to_talk_stop_event(monkeypatch):
+    # Already cancelled recordings must never open a real microphone.
+    from unittest.mock import Mock
+    device = Mock()
+    monkeypatch.setattr("agent.voice.sd", device)
     stop_event = threading.Event()
     stop_event.set()
     audio = record_audio_push_to_talk(stop_event)
     assert isinstance(audio, np.ndarray)
+    assert audio.shape == (0, 1)
+    device.InputStream.assert_not_called()

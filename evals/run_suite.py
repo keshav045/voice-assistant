@@ -17,6 +17,7 @@ Runs all modular evaluation modules:
 14. Promotion Quality Gate
 """
 
+import argparse
 import os
 import sys
 import tempfile
@@ -26,7 +27,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-def run_full_suite() -> Dict[str, Any]:
+def run_full_suite(*, offline: bool = False) -> Dict[str, Any]:
     from evals.harness import EvalHarness
     from evals.eval_retriever import run_retriever_eval
     from evals.eval_retriever_with_reranker import run_reranker_eval
@@ -57,7 +58,7 @@ def run_full_suite() -> Dict[str, Any]:
         ("Latency Profiling", run_latency_eval),
         ("Cost & Budgeting", run_cost_eval),
         ("Leakage Protection", run_leakage_eval),
-        ("Infrastructure Ops", run_ops_eval),
+        ("Infrastructure Ops", lambda h: run_ops_eval(h, offline=offline)),
         ("End-to-End RAG", run_rag_pipeline_eval),
         ("Error Reliability", run_reliability_eval),
         ("Safety Gating", run_safety_eval),
@@ -74,7 +75,7 @@ def run_full_suite() -> Dict[str, Any]:
 
     # Export reports
     out_dir = os.path.dirname(os.path.abspath(__file__))
-    json_path = os.path.join(out_dir, "suite_report.json")
+    json_path = os.path.join(out_dir, "offline_report.json" if offline else "suite_report.json")
     report = harness.export_report(output_path=json_path)
 
     summary = report["summary"]
@@ -85,16 +86,26 @@ def run_full_suite() -> Dict[str, Any]:
     print()
 
     # Promotion Gate
-    check_promotion_readiness(report)
+    if not offline:
+        check_promotion_readiness(report)
 
     return report
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run the isolated Nexus evaluation suite")
+    parser.add_argument("--offline", action="store_true", help="Skip provider configuration and production promotion checks")
+    args = parser.parse_args()
+    if args.offline:
+        os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+        for key in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "NVIDIA_API_KEY", "LANGSMITH_API_KEY"):
+            os.environ[key] = ""
+        os.environ["LANGCHAIN_TRACING_V2"] = os.environ["LANGSMITH_TRACING"] = "false"
+        os.environ["ENABLE_HOST_PYTHON"] = "false"
     with tempfile.TemporaryDirectory(prefix="nexus_eval_") as directory:
         os.environ["NEXUS_TEST_DB_PATH"] = os.path.join(directory, "evaluation.db")
         os.environ["NEXUS_TEST_CHECKPOINTS_DB_PATH"] = os.path.join(directory, "checkpoints.sqlite")
         os.environ["NEXUS_TEST_USE_FAKEREDIS"] = "1"
         os.environ["NEXUS_TEST_ALLOW_CLOUD"] = "0"
-        report = run_full_suite()
+        report = run_full_suite(offline=args.offline)
     sys.exit(0 if report["summary"]["failed_tests"] == 0 else 1)

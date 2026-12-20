@@ -130,8 +130,10 @@ def send_whatsapp_message(
             )
             t.start()
 
-        if clean_msg:
+        if clean_msg and desktop_automation_allowed:
             spoken_text = f"Opening WhatsApp, finding {clean_name} in your chat list, and sending '{clean_msg}'."
+        elif clean_msg:
+            spoken_text = f"Opening WhatsApp. Choose {clean_name} and send '{clean_msg}' there."
         else:
             spoken_text = f"Opening WhatsApp and finding {clean_name}'s chat for you."
 
@@ -140,7 +142,7 @@ def send_whatsapp_message(
             "contact": clean_name,
             "url": whatsapp_url,
             "message": clean_msg,
-            "action": "search_and_send" if clean_msg else "open_chat",
+            "action": "search_and_send" if desktop_automation_allowed else "open_chat",
             "spoken": spoken_text,
         }
 

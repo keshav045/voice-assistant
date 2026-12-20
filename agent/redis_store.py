@@ -17,9 +17,10 @@ _REDIS_URL_BOUND: Optional[str] = None
 _FAKE_REDIS_CLIENT: Optional[Any] = None
 
 
-def _is_test_mode() -> bool:
+def _allow_memory_cache() -> bool:
     return bool(
-        os.environ.get("PYTEST_CURRENT_TEST")
+        os.environ.get("NEXUS_LOCAL") == "1"
+        or os.environ.get("PYTEST_CURRENT_TEST")
         or os.environ.get("NEXUS_TEST_USE_FAKEREDIS") == "1"
         or os.environ.get("NEXUS_TEST_DB_PATH")
     )
@@ -61,7 +62,7 @@ def get_redis_client() -> Any:
         _REDIS_URL_BOUND = redis_url
         return client
 
-    if _is_test_mode():
+    if _allow_memory_cache():
         if _FAKE_REDIS_CLIENT is None:
             import fakeredis
             _FAKE_REDIS_CLIENT = fakeredis.FakeRedis(decode_responses=True)
@@ -77,7 +78,7 @@ def redis_health_check() -> Dict[str, Any]:
     """Probe Redis connectivity without raising exceptions."""
     redis_url = _clean_redis_url()
     if not redis_url or redis_url.startswith("your-"):
-        if _is_test_mode():
+        if _allow_memory_cache():
             try:
                 client = get_redis_client()
                 ok = bool(client.ping())

@@ -9,32 +9,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@100..900&display=swap" rel="stylesheet"/>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          colors: {
-            "primary": "#3525cd",
-            "primary-container": "#4f46e5",
-            "on-primary": "#ffffff",
-            "surface": "#faf8ff",
-            "surface-container": "#eaedff",
-            "surface-container-low": "#f2f3ff",
-            "surface-container-lowest": "#ffffff",
-            "surface-container-high": "#e2e7ff",
-            "surface-container-highest": "#dae2fd",
-            "on-surface": "#131b2e",
-            "on-surface-variant": "#464555",
-            "secondary": "#712ae2",
-          },
-          fontFamily: {
-            sans: ["Geist", "sans-serif"],
-          }
-        }
-      }
-    };
-  </script>
+  <script src="/static/theme.js"></script>
+  <!-- End development assets -->
   <link rel="stylesheet" href="/static/style.css"/>
 </head>
 <body class="bg-surface font-sans text-on-surface antialiased h-screen w-screen flex overflow-hidden">
@@ -107,14 +83,14 @@
       <div class="flex items-center justify-between mb-2">
         <div class="flex items-center gap-1.5">
           <span class="material-symbols-outlined text-primary text-[17px]">podcasts</span>
-          <span class="text-[11px] font-bold text-on-surface">LiveKit WebRTC</span>
+          <span id="voice-engine" class="text-[11px] font-bold text-on-surface">LiveKit WebRTC</span>
         </div>
         <span id="livekit-status-pill" class="text-[9px] px-2 py-0.5 rounded-full font-semibold bg-primary/10 text-primary border border-primary/20">Ready</span>
       </div>
 
       <!-- LiveKit WebRTC Connect / Disconnect Action Button -->
       <div id="livekit-controls" class="flex flex-col gap-1.5">
-        <button id="livekit-connect-btn" onclick="toggleLiveKitConnection()" class="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-primary hover:bg-primary-container text-white text-xs font-semibold transition-all shadow-sm group">
+        <button id="livekit-connect-btn" onclick="toggleMicrophone()" class="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-primary hover:bg-primary-container text-white text-xs font-semibold transition-all shadow-sm group">
           <span class="material-symbols-outlined text-[16px]">mic</span>
           <span id="livekit-connect-btn-label">Connect LiveKit Voice</span>
         </button>
@@ -298,7 +274,7 @@
         </div>
 
         <div class="flex items-center justify-between px-2 text-on-surface-variant text-[11px]">
-          <span class="text-on-surface-variant/70 text-[10px]">Press Enter to send or click the mic for LiveKit real-time voice</span>
+          <span id="voice-hint" role="status" class="text-on-surface-variant/70 text-[10px]">Press Enter to send or click the mic for LiveKit real-time voice</span>
           <span id="turn-latency-label" class="text-on-surface-variant/70 text-[10px]">Model: Nemotron 3 Ultra • LangGraph</span>
         </div>
       </div>
@@ -369,7 +345,7 @@
 
         <div>
           <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Password</label>
-          <input id="auth-password" required type="password" placeholder="At least 6 characters" class="w-full px-3.5 py-2 rounded-xl bg-surface-container-low border border-surface-container text-xs text-on-surface focus:outline-none focus:border-primary"/>
+          <input id="auth-password" required type="password" placeholder="Password" class="w-full px-3.5 py-2 rounded-xl bg-surface-container-low border border-surface-container text-xs text-on-surface focus:outline-none focus:border-primary"/>
         </div>
 
         <button type="submit" id="auth-submit-btn" class="w-full mt-2 py-2.5 rounded-xl bg-primary hover:bg-primary-container text-white text-xs font-bold transition-all shadow-sm">

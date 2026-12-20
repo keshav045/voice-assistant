@@ -3,7 +3,7 @@
 Coordinates:
 1. LangGraph Thread Checkpointing:
    - PostgreSQL checkpointer (`langgraph-checkpoint-postgres` `PostgresSaver`) when DATABASE_URL is configured
-   - Isolated SQLite checkpointer ONLY during pytest unit tests
+   - SQLite checkpointer for local development and isolated tests
 2. Multi-Store State Synchronization:
    - Chat history, sessions, tasks, memory facts, and traces in PostgreSQL + Redis
    - Redis health check & session bundle export
@@ -57,9 +57,10 @@ def _resolve_checkpoints_db_path(explicit_path: Optional[str] = None) -> str:
     )
 
 
-def _is_test_checkpoint_allowed() -> bool:
+def _allow_sqlite_checkpoint() -> bool:
     return bool(
-        os.environ.get("NEXUS_TEST_CHECKPOINTS_DB_PATH")
+        os.environ.get("NEXUS_LOCAL") == "1"
+        or os.environ.get("NEXUS_TEST_CHECKPOINTS_DB_PATH")
         or os.environ.get("PYTEST_CURRENT_TEST")
     )
 
@@ -118,7 +119,7 @@ def get_checkpointer(db_path: Optional[str] = None) -> BaseCheckpointSaver:
     ):
         return _GLOBAL_CHECKPOINTER
 
-    if not _is_test_checkpoint_allowed() and db_path is None:
+    if not _allow_sqlite_checkpoint() and db_path is None:
         logger.warning("DATABASE_URL is not set; using InMemorySaver for checkpointer until PostgreSQL is configured.")
         return InMemorySaver()
 
@@ -299,7 +300,7 @@ def health_check_persistence() -> Dict[str, Any]:
 
     return {
         "database_connected": db_ok,
-        "database_backend": "postgresql" if pg_active else "test_sqlite",
+        "database_backend": "postgresql" if pg_active else ("sqlite" if os.getenv("NEXUS_LOCAL") == "1" else "test_sqlite"),
         "wal_mode_active": wal_mode,
         "redis_connected": bool(redis_status.get("connected")),
         "redis_backend": redis_status.get("backend"),

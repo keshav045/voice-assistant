@@ -135,6 +135,8 @@ def clean_spoken_text(text: str) -> str:
 
 def record_audio_push_to_talk(stop_event: threading.Event, samplerate: int = DEFAULT_SAMPLERATE):
     """Record audio from the default microphone until stop_event is set."""
+    if stop_event.is_set() and np is not None:
+        return np.zeros((0, 1), dtype=np.int16)
     if sd is None or np is None:
         logger.warning("sounddevice or numpy not available in this environment.")
         return np.zeros((0, 1), dtype=np.int16) if np is not None else None
